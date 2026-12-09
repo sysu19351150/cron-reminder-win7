@@ -347,6 +347,7 @@ const AUTOSTART_CACHE_TTL = 5 * 60 * 1000;
 const AUTOSTART_QUERY_TIMEOUT = 10000;
 const autoStartState = { state: 'unknown', value: '', checkedAt: 0, reason: '' };
 let autoStartProbe = null;
+let autoStartVersion = 0;
 
 function cloneAutoStartState() {
   return {
@@ -383,17 +384,29 @@ function getAutoStartState(options) {
     return Promise.resolve(cloneAutoStartState());
   }
   if (autoStartProbe) return autoStartProbe;
+  const probeVersion = autoStartVersion;
   autoStartProbe = queryAutoStartValue().then(result => {
-    autoStartState.state = result.ok ? (result.value ? 'enabled' : 'disabled') : 'error';
-    autoStartState.value = result.value || '';
-    autoStartState.checkedAt = Date.now();
-    autoStartState.reason = result.reason || '';
-    return cloneAutoStartState();
+    const fresh = {
+      state: result.ok ? (result.value ? 'enabled' : 'disabled') : 'error',
+      value: result.value || '',
+      checkedAt: Date.now(),
+      reason: result.reason || ''
+    };
+    if (probeVersion === autoStartVersion) {
+      autoStartState.state = fresh.state;
+      autoStartState.value = fresh.value;
+      autoStartState.checkedAt = fresh.checkedAt;
+      autoStartState.reason = fresh.reason;
+    }
+    return fresh;
   }).catch(e => {
-    autoStartState.state = 'error';
-    autoStartState.checkedAt = Date.now();
-    autoStartState.reason = e.message;
-    return cloneAutoStartState();
+    const fresh = { state: 'error', value: '', checkedAt: Date.now(), reason: e.message };
+    if (probeVersion === autoStartVersion) {
+      autoStartState.state = fresh.state;
+      autoStartState.checkedAt = fresh.checkedAt;
+      autoStartState.reason = fresh.reason;
+    }
+    return fresh;
   }).then(finalState => {
     autoStartProbe = null;
     return finalState;
@@ -403,6 +416,7 @@ function getAutoStartState(options) {
 
 // 写路径成功后直接刷新缓存，避免刚保存完又去读一次注册表
 function rememberAutoStartState(enabled) {
+  autoStartVersion += 1;
   autoStartState.state = enabled ? 'enabled' : 'disabled';
   autoStartState.value = enabled ? buildAutostartCommand() : '';
   autoStartState.checkedAt = Date.now();

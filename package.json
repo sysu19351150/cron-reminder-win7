@@ -4,19 +4,17 @@
   "main": "server.js",
   "bin": "server.js",
   "dependencies": {
-    "jquery": "^4.1.0",
-    "jquery-cron": "^1.0.0",
     "lodash": "^4.17.21",
     "node-cron": "^3.0.2",
     "node-notifier": "^10.0.1"
   },
   "devDependencies": {
-    "pkg": "^5.8.1",
-    "jest": "^29.7.0"
+    "jest": "^29.7.0",
+    "pkg": "^5.8.1"
   },
   "scripts": {
     "start": "node server.js",
-    "build": "pkg . --targets node12-win-x64 --output dist/reminder-server.exe",
+    "build": "pkg . --targets node12-win-x64 --compress Brotli --output dist/reminder-server.exe",
     "test": "jest",
     "test:config": "node test-config.js",
     "test:config:exe": "node test-config.js --exe dist/reminder-server.exe",

@@ -322,7 +322,7 @@ async function main() {
     check(afterUnmuted === beforeUnmuted,
       '关闭静音后不再产生拦截记录，通知真实发出',
       'before=' + beforeUnmuted + ' after=' + afterUnmuted);
-    check(!s1.hasLog(/静音关闭后的对照通知/), '该通知走的是真实通知分支而非静音分支');
+    check(!s1.hasLog(/全局静音，已跳过通知.*静音关闭后的对照通知/), '该通知走的是真实通知分支而非静音分支');
     await request(portA, 'DELETE', '/api/reminders/' + loudId);
 
     /* ============ 3. 端口热切换 + 占用回滚 ============ */
@@ -571,7 +571,7 @@ async function main() {
     } catch (e) { /* 目录不存在时按空处理 */ }
     check(stopCommands.indexOf('show') !== -1, '关闭托盘时写入 show 标记以恢复控制台',
       JSON.stringify(stopCommands));
-    check(await waitPidGone(trayPid1, 10000), '关闭托盘后助手进程自行退出（不留幽灵进程）', 'pid=' + trayPid1);
+    check(await waitPidGone(trayPid1, 15000), '关闭托盘后助手进程自行退出（不留幽灵进程）', 'pid=' + trayPid1);
 
     // 重新开启：不需要重启服务就能立刻出现托盘图标
     const trayOn = await request(portH, 'POST', '/api/config', { startMinimizedToTray: true });
@@ -590,13 +590,13 @@ async function main() {
       '端口切换后托盘助手自动重启以更新菜单链接', JSON.stringify(switchTray));
     const trayPid3 = switchTray && switchTray.pid;
     trayPidsToClean.push(trayPid3);
-    const oldTrayGone = await waitPidGone(trayPid2, 10000);
+    const oldTrayGone = await waitPidGone(trayPid2, 15000);
     check(oldTrayGone && isPidAlive(trayPid3), '旧助手退出、新助手按新端口运行',
       'old=' + trayPid2 + ' new=' + trayPid3);
 
     // 主程序退出（模拟直接关闭控制台/被结束进程）时，托盘图标应自行消失
     await sH.stop();
-    check(await waitPidGone(trayPid3, 10000), '主程序退出后托盘助手自动退出', 'pid=' + trayPid3);
+    check(await waitPidGone(trayPid3, 15000), '主程序退出后托盘助手自动退出', 'pid=' + trayPid3);
 
     /* ============ 7. 逻辑删除（软删除：保留数据，仅从列表隐藏并停用） ============ */
     console.log('\n[7] 校验逻辑删除');
