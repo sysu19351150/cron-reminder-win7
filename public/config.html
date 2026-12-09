@@ -317,6 +317,15 @@
         </div>
 
         <div class="form-group">
+          <label for="historyLimit">历史记录容量</label>
+          <div class="field">
+            <input id="historyLimit" type="number" min="100" max="10000" step="1">
+            <span class="unit">条（100-10000）</span>
+            <div class="field-hint">触发历史最多保留的条数，写入新记录时超出上限自动淘汰最旧记录；清空历史请到「历史记录」页操作。<span class="scope scope-now">即时</span></div>
+          </div>
+        </div>
+
+        <div class="form-group">
           <label for="webPort">服务端口</label>
           <div class="field">
             <input id="webPort" type="number" min="1024" max="65535" step="1">
@@ -366,7 +375,8 @@
     var LIMITS = {
       notificationDuration: { min: 1, max: 60, def: 5 },
       maxCatchupHours: { min: 1, max: 168, def: 48 },
-      webPort: { min: 1024, max: 65535, def: 28765 }
+      webPort: { min: 1024, max: 65535, def: 28765 },
+      historyLimit: { min: 100, max: 10000, def: 1000 }
     };
 
     var runtime = {};
@@ -427,6 +437,7 @@
         document.getElementById('notificationDuration').value = cfg.notificationDuration;
         document.getElementById('maxCatchupHours').value = cfg.maxCatchupHours;
         document.getElementById('webPort').value = cfg.webPort;
+        document.getElementById('historyLimit').value = cfg.historyLimit;
         renderRuntime(payload.runtime);
       } catch (e) {
         showResult('配置读取失败，请确认服务是否还在运行。', false);
@@ -442,6 +453,7 @@
       document.getElementById('notificationDuration').value = LIMITS.notificationDuration.def;
       document.getElementById('maxCatchupHours').value = LIMITS.maxCatchupHours.def;
       document.getElementById('webPort').value = LIMITS.webPort.def;
+      document.getElementById('historyLimit').value = LIMITS.historyLimit.def;
       showResult('已恢复默认值，点“保存配置”后生效。', true);
     }
 
@@ -456,7 +468,8 @@
         startMinimizedToTray: document.getElementById('startMinimizedToTray').checked,
         notificationDuration: clampField('notificationDuration'),
         maxCatchupHours: clampField('maxCatchupHours'),
-        webPort: clampField('webPort')
+        webPort: clampField('webPort'),
+        historyLimit: clampField('historyLimit')
       };
 
       try {
@@ -521,6 +534,7 @@
         document.getElementById('notificationDuration').value = cfg.notificationDuration;
         document.getElementById('maxCatchupHours').value = cfg.maxCatchupHours;
         document.getElementById('webPort').value = cfg.webPort;
+        document.getElementById('historyLimit').value = cfg.historyLimit;
 
         // 刷新“当前运行状态”里的托盘/自启实时值（端口刚切换时旧地址会失效，忽略即可）
         fetch('/api/config').then(function (r) { return r.json(); }).then(function (p) {
@@ -533,7 +547,7 @@
     }
 
     // 数字框失焦时即时收敛
-    ['notificationDuration', 'maxCatchupHours', 'webPort'].forEach(function (id) {
+    ['notificationDuration', 'maxCatchupHours', 'webPort', 'historyLimit'].forEach(function (id) {
       document.getElementById(id).addEventListener('blur', function () { clampField(id); });
     });
 

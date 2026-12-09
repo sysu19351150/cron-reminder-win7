@@ -523,7 +523,10 @@
       <h1 class="page-title">定时提醒配置</h1>
       <div class="page-head-bar">
         <p class="page-desc">配置 Cron 表达式，到点自动推送提醒内容</p>
-        <a class="head-link" href="/config">全局设置 →</a>
+        <div style="display:flex;gap:8px;flex:none">
+          <a class="head-link" href="/history">历史记录 →</a>
+          <a class="head-link" href="/config">全局设置 →</a>
+        </div>
       </div>
     </div>
 
@@ -1025,6 +1028,7 @@
             ${buildJumpRow(item.jumpUrl)}
             <div class="item-actions">
               <button class="btn btn-default btn-sm" data-act="edit" data-id="${esc(item.id)}">编辑</button>
+              <button class="btn btn-default btn-sm" data-act="hist" data-id="${esc(item.id)}">历史</button>
               <button class="btn btn-danger btn-sm" data-act="del" data-id="${esc(item.id)}">删除</button>
             </div>
           `;
@@ -1043,6 +1047,7 @@
       if (!btn) return;
       const id = btn.dataset.id;
       if (btn.dataset.act === 'edit') editReminder(id);
+      else if (btn.dataset.act === 'hist') location.href = '/history?reminderId=' + encodeURIComponent(id);
       else delReminder(id);
     });
 

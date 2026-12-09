@@ -10,11 +10,12 @@
 ## 快速上手
 ```bash
 npm install        # 依赖：lodash、node-cron、node-notifier（devDependencies: pkg）
-npm start          # 启动服务，配置页 http://localhost:28765
+npm start          # 启动服务，配置页 http://localhost:28765（运行日志写入 data/logs/）
 node test-init.js  # 可选：生成 3 条测试提醒数据
 npm run test:config        # 源码模式跑全局配置/托盘生效性检查
 npm run test:config:exe    # 同一套检查跑打包后的 exe
 npm run test:preview       # 校验前端「接下来 5 次触发时间」计算
+npm run test:history       # 校验提醒历史记录（记录口径/快照/容量/筛选分页/统计/清空）
 npm run build      # pkg 打包为单文件 dist/reminder-server.exe（node12-win-x64）
 ```
 
@@ -22,20 +23,24 @@ npm run build      # pkg 打包为单文件 dist/reminder-server.exe（node12-wi
 | 文件 | 职责 | 改动注意 |
 |------|------|----------|
 | `server.js` | 后端：HTTP 服务 + node-cron 调度 + node-notifier 通知 + 本地 JSON 持久化 + 托盘助手管理 | 只认知 `cronExpr` 字符串并调度；数据/API 契约见下 |
+| `logger.js` | 统一日志组件：分级、按天/按大小滚动、保留期清理、字段脱敏、文本/JSON 双格式 | 零外部依赖、必须兼容 Node 12；新增日志只能通过它输出 |
+| `history.js` | 提醒历史记录存储：触发快照、容量淘汰、原子写入、查询/统计/清空 | 零外部依赖、兼容 Node 12；写盘失败只留日志，绝不阻塞通知与调度 |
 | `public/index.html` | 提醒配置主页面（原生 HTML/CSS/JS，单文件） | **必须保持单文件**，见「核心约定」 |
-| `public/config.html` | 全局设置页（静音/时长/补提醒/端口/自启/托盘），与主页面在当前标签页内互跳 | 同样是单文件前端，路由见 `server.js` |
+| `public/config.html` | 全局设置页（静音/时长/补提醒/端口/自启/托盘/历史容量），与主页面在当前标签页内互跳 | 同样是单文件前端，路由见 `server.js` |
+| `public/history.html` | 历史记录页（筛选/统计/按天时间线/详情展开/游标分页/清空） | 单文件前端；支持 `?reminderId=xxx` 只看单条提醒 |
 | `public/cron-editor.js/.css` | 6 维度图形化 Cron 编辑器（历史例外，不新拆文件） | 改表达式生成规则时要同步 `setValue` 回填与预览 |
 | `assets/tray.ps1` | 托盘助手：PowerShell 2.0 + WinForms NotifyIcon，负责隐藏控制台、托盘菜单、退出 | 必须保持 PS2 兼容；经 pkg assets 打进 exe，运行时释放到临时目录 |
 | `产品设计原型文档.md` | 完整产品设计 + 分优先级路线图（P0~P3） | 权威规格来源 |
 | `package.json` | 依赖、scripts、pkg 打包配置（assets 含 public、assets 与 notifu.exe） | Win7 打包用 node12 目标 |
 | `test-init.js` | 一次性写入 3 条测试提醒 | 会覆盖 `data/reminders.json` |
 | `test-cron-preview.js` | 从 `index.html` 提取预览引擎并校验与 node-cron 一致 | 改预览算法/标记块时同步维护 |
+| `test-history.js` | 历史记录 38 项断言（记录口径/快照/容量/筛选分页/统计/清空） | 改 history.js / 历史 API 时同步维护 |
 | `data/*.json` | 运行时数据，已被 `.gitignore` 忽略 | 首次运行自动生成 |
 
 ## 核心约定（改动前必读）
 
 ### 1. 前端必须是单文件 `public/index.html`
-`server.js` 显式服务 `GET /`、`GET /index.html`（主页面）和 `GET /config`、`GET /config.html`（全局设置页），并兜底服务 `public/` 下已存在的静态文件与 `node_modules/` 资源。
+`server.js` 显式服务 `GET /`、`GET /index.html`（主页面）、`GET /config`、`GET /config.html`（全局设置页）和 `GET /history`、`GET /history.html`（历史记录页，按 pathname 匹配以支持查询参数），并兜底服务 `public/` 下已存在的静态文件与 `node_modules/` 资源。
 - 新增前端逻辑仍内联到对应页面，**不要**新建独立 .js/.css（`cron-editor.js/.css` 为历史例外）。
 - 新增页面必须同步在 `server.js` 加路由（如 `/config`），否则访问会 404。
 
@@ -60,15 +65,30 @@ node-cron 使用 6 段：`秒 分 时 日 月 周`（周：0 或 7 = 周日，1=
 提醒还带 `lastFiredTimestamp`、`lastCatchupTimestamp`（关机补提醒基准，缺省/异常时由 `migrateReminderFields` 修复）与 `jumpUrl`（通知点击跳转地址）。
 
 ### 3.1 全局配置字段（`data/config.json`）
-`muted`、`notificationDuration`（1-60 秒）、`maxCatchupHours`（1-168）、`webPort`（1024-65535）、`autoStart`、`enableCatchupCheck`、`startMinimizedToTray`（默认 `true`）。
+`muted`、`notificationDuration`（1-60 秒）、`maxCatchupHours`（1-168）、`webPort`（1024-65535）、`autoStart`、`enableCatchupCheck`、`startMinimizedToTray`（默认 `true`）、`historyLimit`（100-10000，默认 1000）。
 新增字段必须同步：`DEFAULT_CONFIG` → `normalizeConfig` → `config.html` 表单/`LIMITS` → `test-config.js` 断言。
 
+### 3.2 历史记录（`data/history.json`，数组，追加序即时间序）
+```json
+[{ "id": "hist_1", "reminderId": "rem_1", "name": "喝水提醒", "contentSummary": "该站起来喝杯水啦",
+   "type": "normal", "plannedAt": 1765245600000, "firedAt": 1765245600000,
+   "status": "shown", "clicked": false, "clickedAt": 0, "jumpUrl": "" }]
+```
+口径（详见 `产品设计原型文档.md` 3.5 节）：
+- 一条触发写一条记录，存**触发时快照**（内容截断 200 字），编辑/删除提醒不改写历史；记录主体只增不改，仅 `clicked/clickedAt/status` 允许回填。
+- `type`：`normal`（plannedAt=firedAt）/ `catchup`（plannedAt 为原定时间）；`status`：`shown` / `muted`（静音跳过也记录）/ `failed`。
+- 容量由 `historyLimit` 控制，写入时超限淘汰最旧记录；`id` 取磁盘最大 `hist_N`+1（重启不撞号），分页游标 `before` 直接用 id。
+- 历史记录（产品数据，进 UI）与运行日志（`data/logs`，排障用）分开存储，互不替代。
+
 ### 4. API 契约
-- `GET  /api/config` → 返回全局配置 + `runtime`（实际监听端口、是否打包 exe、注册表自启状态、`traySupported/trayActive/trayPid/trayError`）
+- `GET  /api/config` → 返回全局配置 + `runtime`（实际监听端口、是否打包 exe、注册表自启状态、`traySupported/trayActive/trayPid/trayError`、`dataDir/configPath/logDir`）
 - `POST /api/config` → 合并写入并归一化（数值夹范围、字符串转布尔）；端口热切换、自启即时写注册表、托盘即时启停；端口切换失败自动回滚。响应里的 `applied` 含 `port / autoStart / tray` 三块，`applied.tray` 会带 `ok / changed / active / pid / restarted`
 - `GET  /api/reminders` → 返回提醒数组
 - `POST /api/reminders` → 有 `id` 时编辑、无 `id` 时新增；含 `enabled` 时按需 start/stop 调度
 - `DELETE /api/reminders/:id` → 删除并停止调度
+- `GET  /api/history?limit&before&reminderId&type&status&from&to&keyword` → `{code:0, data:[记录], nextBefore}`；`before` 为上一页最后一条 id，`nextBefore` 为空表示没有更多；`from/to` 为 firedAt 毫秒区间
+- `GET  /api/history/stats?reminderId&type&from&to&keyword` → `{code:0, data:{total, shown, muted, failed, catchup, clicked}}`
+- `DELETE /api/history` → 清空全部历史（物理清空、不可恢复，前端二次确认），返回 `{cleared:N}`；历史写入只由调度器内部完成，不开放外部写入接口
 - 数据写入形如原子化：先写 `.tmp` 再 rename（已有实现）
 
 ### 5. 图形化配置与 `cronExpr` 必须可互相转换
@@ -96,9 +116,26 @@ node-cron 使用 6 段：`秒 分 时 日 月 周`（周：0 或 7 = 周日，1=
 - 托盘菜单：打开提醒配置（`/`）、全局设置（`/config`）、退出程序（结束服务进程）；双击图标打开提醒配置。
 - 测试隔离：`REMINDER_TRAY_DISABLE=1` 时 `startTray` 直接返回 skipped；`test-config.js` 默认给所有临时实例加这个变量，只有托盘用例显式传 `0`。
 
+### 9. 日志规范（`logger.js`）
+
+- 服务端所有输出统一走 `logger.js`，**禁止**再出现 `console.log/warn/error`；`test-config.js` 的部分断言依赖日志文案，改文案要同步维护断言。
+- 位置：`data/logs/app-YYYY-MM-DD.log`（打包后为 exe 同级 `data/logs`），可用 `REMINDER_LOG_DIR` 覆盖。
+- 格式：`2026-12-09 10:03:47.191 INFO  [server:http] 接口请求完成 reqId="…" method="GET" path="/api/reminders" status=200 durationMs=13`。字符串值统一加引号，异常展开为 `err.message` / `err.stack`。
+- 级别：`error > warn > info > debug`，默认 `info`（接口访问记 info，静态资源记 debug），用 `REMINDER_LOG_LEVEL` 调整。
+- 文件策略：单文件 5MB 滚动为 `.1`~`.5`，按天切分，默认保留 14 天（`REMINDER_LOG_RETENTION_DAYS`）；`REMINDER_LOG_FORMAT=json` 可切为单行 JSON 便于采集。
+- 模块划分：用 `log.child('notify' | 'scheduler' | 'catchup' | 'http' | 'tray' | 'config' | 'store')`，新增模块沿用该方式，不要自建 logger。
+- 请求关联：每个 HTTP 请求带 `X-Request-Id`（同名请求头可透传），访问日志与业务日志用 `reqId` 串联。
+- 安全：`password/token/secret/cookie/authorization` 等字段自动打码；不要把提醒正文之外的隐私数据写进日志。
+- 稳定性：`uncaughtException` / `unhandledRejection` 已在入口兜底记录；打包后控制台不可用时日志组件自动降级为仅写文件，不影响通知与调度。
+
 ## 当前实现状态（对照路线图，版本命名与 `产品设计原型文档.md` 第八节一致）
 - ✅ v1.0 核心版：服务常驻、秒级调度、原生通知、JSON 原子化持久化、增删改查、通知点击跳转、pkg 打包（`node12-win-x64`）。
 - ✅ v1.5 增强版：系统托盘驻留 + 开机自启；并额外交付全局设置页（静音、气泡时长、补提醒开关与回溯时长、端口热切换、启动最小化托盘）。
 - ✅ v2.0 图形化版（部分）：6 维度标签页编辑器（`*` / 区间 / 步长 / 多选），并实时显示「接下来 5 次触发时间」（37 项断言，`npm run test:preview`）。
-- ✅ v2.5 补提醒（部分）：关机补提醒机制（`enableCatchupCheck` 开关 + `maxCatchupHours` 回溯窗口，启动时单条补发错过的点）。托盘与全局配置在源码/exe 各覆盖 72 项断言（`npm run test:config` / `npm run test:config:exe`）。
-- ⏳ 待办（详见 `产品设计原型文档.md` 第八节与第十节）：提示音、历史记录、「稍后提醒」、托盘图标随静音变灰、周/月日历视图配置等。
+- ✅ v2.5 补提醒（部分）：关机补提醒机制（`enableCatchupCheck` 开关 + `maxCatchupHours` 回溯窗口，启动时单条补发错过的点）。托盘与全局配置在源码/exe 各覆盖 79 项断言（`npm run test:config` / `npm run test:config:exe`）。
+- ✅ v2.5 历史记录（P0+P1）：`history.js` 触发快照存储 + 容量淘汰，独立 `/history` 页（筛选/统计/按天时间线/详情/分页/清空），主页面全局入口 + 每条提醒「历史」按钮，`historyLimit` 全局配置；`npm run test:history` 38 项断言。P2（导出 CSV、点击率趋势、稍后提醒联动）未做。
+- ✅ 日志体系：统一 `logger.js`（分级 / 按天与按大小滚动 / 保留期清理 / 字段脱敏 / 请求 ID / 进程级兜底），全量替换 `console.*`。
+- ⏳ 待办（详见 `产品设计原型文档.md` 第八节与第十节）：提示音、「稍后提醒」、历史记录 P2（导出 CSV / 点击率趋势）、托盘图标随静音变灰、周/月日历视图配置等。
+
+## 已知性能问题（未修复）
+- `GET /api/config` 里的 `reg query`（读注册表自启状态）在本机实测 0.4–4 秒，会让接口偶发变慢；后续可考虑缓存注册表状态（写/删自启项后主动失效）。

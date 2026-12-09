@@ -2,11 +2,14 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { exec, execSync, spawn } = require('child_process');
+const querystring = require('querystring');
 const _ = require('lodash');
 const cron = require('node-cron');
 const notifierLib = require('node-notifier');
 const os = require('os');
 const { findLastMissedTriggerPoint } = require('./cron-catchup');
+const logging = require('./logger');
+const historyStore = require('./history');
 
 // 数据文件路径：打包成 exe 后 __dirname 指向只读快照，运行时数据统一放到 exe 同级目录
 // REMINDER_DATA_DIR 仅用于自动化测试时把数据隔离到临时目录
@@ -16,8 +19,56 @@ const DATA_DIR = process.env.REMINDER_DATA_DIR
   : path.join(APP_DIR, 'data');
 const DATA_PATH = path.join(DATA_DIR, 'reminders.json');
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+const HISTORY_PATH = path.join(DATA_DIR, 'history.json');
 const ICON_PATH = path.join(APP_DIR, 'assets', 'icon.png');
 const DEFAULT_PORT = 28765;
+
+// 版本号写进启动日志，便于线上问题定位到具体构建
+let APP_VERSION = '0.0.0';
+try {
+  APP_VERSION = require('./package.json').version || APP_VERSION;
+} catch (e) {
+  // 打包环境读不到 package.json 时忽略
+}
+
+// ---------------- 日志 ----------------
+// 日志与数据文件同级（打包后位于 exe 同级 data/logs），避免写入 pkg 只读快照。
+// 环境变量：REMINDER_LOG_DIR / REMINDER_LOG_LEVEL / REMINDER_LOG_FORMAT / REMINDER_LOG_MAX_SIZE / REMINDER_LOG_RETENTION_DAYS
+const LOG_DIR = process.env.REMINDER_LOG_DIR
+  ? path.resolve(process.env.REMINDER_LOG_DIR)
+  : path.join(DATA_DIR, 'logs');
+
+logging.init({
+  dir: LOG_DIR,
+  level: process.env.REMINDER_LOG_LEVEL || 'info',
+  format: process.env.REMINDER_LOG_FORMAT || 'text',
+  maxFileSize: process.env.REMINDER_LOG_MAX_SIZE || 5 * 1024 * 1024,
+  retentionDays: process.env.REMINDER_LOG_RETENTION_DAYS || 14
+});
+
+const log = logging.createLogger('server');
+const logNotify = log.child('notify');
+const logScheduler = log.child('scheduler');
+const logCatchup = log.child('catchup');
+const logHttp = log.child('http');
+const logTray = log.child('tray');
+const logConfig = log.child('config');
+const logStore = log.child('store');
+const logHistory = log.child('history');
+
+// 历史记录存储：与提醒数据同目录，写盘失败只留日志，绝不阻塞通知与调度
+historyStore.init({ filePath: HISTORY_PATH, logger: logHistory });
+
+// 进程级兜底：任何未捕获异常都必须留下现场，写在日志里再退出
+process.on('uncaughtException', err => {
+  log.error('未捕获异常，进程即将退出', { err: err });
+  process.exit(1);
+});
+process.on('unhandledRejection', reason => {
+  log.error('未处理的 Promise 拒绝', {
+    err: reason instanceof Error ? reason : { message: String(reason) }
+  });
+});
 
 // 全局配置默认值：新增字段时同步补到这里
 const DEFAULT_CONFIG = {
@@ -28,14 +79,17 @@ const DEFAULT_CONFIG = {
   autoStart: false,
   enableCatchupCheck: true,
   // 启动后最小化到系统托盘（打包 exe 时隐藏控制台窗口，只在通知区保留图标）
-  startMinimizedToTray: true
+  startMinimizedToTray: true,
+  // 历史记录容量上限（条），超出按时间淘汰最旧记录
+  historyLimit: 1000
 };
 
 // 数值型配置的取值范围，前端配置页与后端校验共用同一套口径
 const CONFIG_LIMITS = {
   notificationDuration: { min: 1, max: 60 },
   maxCatchupHours: { min: 1, max: 168 },
-  webPort: { min: 1024, max: 65535 }
+  webPort: { min: 1024, max: 65535 },
+  historyLimit: { min: 100, max: 10000 }
 };
 
 // 图标文件存在时才传给通知器（Win7 的 notifu 对不存在的图标路径会报错）
@@ -66,12 +120,12 @@ function createNotifier() {
     if (!fs.existsSync(dstPath) || fs.statSync(dstPath).size !== buf.length) {
       fs.writeFileSync(dstPath, buf);
     }
-    console.log('通知组件已就绪:', dstPath);
+    logNotify.info('通知组件已就绪', { path: dstPath });
     const balloon = new notifierLib.WindowsBalloon({ customPath: dstPath });
     balloon.usesBalloon = true;
     return balloon;
   } catch (e) {
-    console.warn('提取 notifu 失败，回退默认通知器:', e.message);
+    logNotify.warn('提取 notifu 失败，回退默认通知器', { err: e });
     return notifierLib;
   }
 }
@@ -91,18 +145,28 @@ function applyNotifyWait(options) {
   return options;
 }
 
-// 统一的“发通知”出口：静音开关在这里生效，同时负责点击跳转
-function notifyUser(options, jumpUrl) {
+// 统一的“发通知”出口：静音开关在这里生效，同时负责点击跳转与历史记录状态回填
+function notifyUser(options, jumpUrl, historyId) {
   const config = loadConfig();
   if (config.muted) {
-    console.log(`[静音] 已跳过通知: ${options.title} - ${options.message}`);
+    logNotify.info('全局静音，已跳过通知', { title: options.title, message: options.message });
+    if (historyId) historyStore.update(historyId, { status: 'muted' });
     return false;
   }
   applyNotifyWait(options);
   notifier.notify(options, (err, res) => {
-    if ((res === 'activate' || res === 'click') && jumpUrl) {
-      console.log('通知点击，执行跳转:', jumpUrl);
-      openResource(jumpUrl);
+    if (err) {
+      logNotify.warn('通知发送失败', { title: options.title, err: err });
+      if (historyId) historyStore.update(historyId, { status: 'failed' });
+      return;
+    }
+    if (res === 'activate' || res === 'click') {
+      // 点击即算“已查看”，与是否配置跳转无关
+      if (historyId) historyStore.update(historyId, { clicked: true, clickedAt: Date.now() });
+      if (jumpUrl) {
+        logNotify.info('通知被点击，执行跳转', { jumpUrl: jumpUrl });
+        openResource(jumpUrl);
+      }
     }
   });
   return true;
@@ -140,10 +204,10 @@ function openResource(target) {
       cmd = `xdg-open "${processedTarget}"`;
     }
     exec(cmd, (err) => {
-      if (err) console.warn('打开资源失败:', target, err.message);
+      if (err) logNotify.warn('打开跳转资源失败', { target: target, err: err });
     });
   } catch (e) {
-    console.warn('处理跳转失败:', e.message);
+    logNotify.warn('处理跳转失败', { target: target, err: e });
   }
 }
 
@@ -165,6 +229,8 @@ function initDataStore() {
   if (!fs.existsSync(CONFIG_PATH)) {
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2));
   }
+  // 历史记录文件：首次运行生成空数组
+  if (!fs.existsSync(HISTORY_PATH)) fs.writeFileSync(HISTORY_PATH, '[]');
 }
 
 // 原子化安全写入JSON文件
@@ -172,6 +238,7 @@ function saveReminders(reminders) {
   const tempPath = DATA_PATH + '.tmp';
   fs.writeFileSync(tempPath, JSON.stringify(reminders, null, 2));
   fs.renameSync(tempPath, DATA_PATH);
+  logStore.debug('提醒数据已写入', { path: DATA_PATH, count: reminders.length });
 }
 
 // 原子化安全写入配置文件
@@ -179,6 +246,7 @@ function saveConfig(config) {
   const tempPath = CONFIG_PATH + '.tmp';
   fs.writeFileSync(tempPath, JSON.stringify(config, null, 2));
   fs.renameSync(tempPath, CONFIG_PATH);
+  logConfig.debug('全局配置已写入', { path: CONFIG_PATH });
 }
 
 // 布尔值宽松解析：字符串 "false" 不能被当成 true
@@ -218,6 +286,9 @@ function normalizeConfig(input, base) {
   }
   if ('webPort' in src) {
     merged.webPort = clampNumber(src.webPort, CONFIG_LIMITS.webPort, DEFAULT_CONFIG.webPort);
+  }
+  if ('historyLimit' in src) {
+    merged.historyLimit = clampNumber(src.historyLimit, CONFIG_LIMITS.historyLimit, DEFAULT_CONFIG.historyLimit);
   }
   return merged;
 }
@@ -322,7 +393,7 @@ function applyAutoStart(enabled) {
     }
     return { ok: true, enabled: isAutoStartEnabled() };
   } catch (e) {
-    console.warn('设置开机自启失败:', e.message);
+    logConfig.warn('设置开机自启失败', { err: e });
     return { ok: false, reason: e.message };
   }
 }
@@ -418,25 +489,25 @@ function startTray(port) {
         trayProcess = null;
         trayPort = 0;
       }
-      console.warn('托盘助手启动失败:', err.message);
+      logTray.warn('托盘助手启动失败', { err: err });
     });
     child.on('exit', code => {
       if (trayProcess === child) {
         trayProcess = null;
         trayPort = 0;
       }
-      if (code && code !== 0) console.warn('托盘助手已退出, code=' + code);
+      if (code && code !== 0) logTray.warn('托盘助手异常退出', { exitCode: code, pid: child.pid });
     });
     child.unref();
 
-    console.log(`托盘图标已启动, pid=${child.pid}, 端口=${port}${hideConsole ? ', 将隐藏控制台' : ''}`);
+    logTray.info('托盘图标已启动', { pid: child.pid, port: port, hideConsole: !!hideConsole });
     return { ok: true, active: true, pid: child.pid, hiddenConsole: !!hideConsole };
   } catch (e) {
     lastTrayError = e.message;
     trayProcess = null;
     trayPort = 0;
     trayStopFile = '';
-    console.warn('托盘启动失败:', e.message);
+    logTray.warn('托盘启动失败', { err: e });
     return { ok: false, active: false, reason: e.message };
   }
 }
@@ -509,12 +580,25 @@ function generateReminderId(list) {
 
 // 执行补提醒通知
 function fireCatchupNotification(reminder, triggerTime) {
-  console.log(`补提醒触发: ${reminder.name} (原定时间: ${formatTime(triggerTime)})`);
+  logCatchup.info('补提醒触发', {
+    reminderId: reminder.id,
+    name: reminder.name,
+    plannedAt: formatTime(triggerTime)
+  });
+  const historyRecord = historyStore.append({
+    reminderId: reminder.id,
+    name: reminder.name,
+    content: reminder.content,
+    type: 'catchup',
+    plannedAt: triggerTime,
+    firedAt: Date.now(),
+    jumpUrl: reminder.jumpUrl
+  }, loadConfig().historyLimit);
   notifyUser({
     title: `📌 补提醒 - ${reminder.name}`,
     message: `原定 ${formatTime(triggerTime).split(' ')[1]} 触发\n${reminder.content}`,
     ...getIconOption()
-  }, reminder.jumpUrl);
+  }, reminder.jumpUrl, historyRecord && historyRecord.id);
 }
 
 // 启动前执行回溯检查，处理所有错过的提醒
@@ -522,7 +606,7 @@ function runCatchupCheck() {
   const config = loadConfig();
   // 如果补提醒开关关闭，直接跳过整个回溯流程
   if (!config.enableCatchupCheck) {
-    console.log('补提醒功能已关闭，跳过回溯检查');
+    logCatchup.info('补提醒功能已关闭，跳过回溯检查');
     return JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8')).map(migrateReminderFields);
   }
   
@@ -566,7 +650,11 @@ function runCatchupCheck() {
   if (hasChanges) {
     saveReminders(reminders);
   }
-  console.log('关机补提醒检查完成');
+  logCatchup.info('关机补提醒检查完成', {
+    scanned: reminders.length,
+    windowHours: config.maxCatchupHours,
+    changed: hasChanges
+  });
   return reminders;
 }
 
@@ -574,10 +662,14 @@ function runCatchupCheck() {
 function loadAllTasks() {
   // 先执行回溯检查，拿到带完整字段的提醒列表
   const reminders = runCatchupCheck();
+  let scheduled = 0;
   reminders.forEach(reminder => {
-    if (reminder.enabled && !reminder.deleted) startTask(reminder);
+    if (reminder.enabled && !reminder.deleted) {
+      startTask(reminder);
+      scheduled++;
+    }
   });
-  console.log(`已加载 ${reminders.length} 条提醒规则`);
+  logScheduler.info('提醒任务加载完成', { total: reminders.length, scheduled: scheduled });
 }
 
 // 启动单个定时任务
@@ -587,12 +679,25 @@ function startTask(reminder) {
   
   const task = cron.schedule(reminder.cronExpr, () => {
     const now = Date.now();
-    console.log(`触发提醒: ${reminder.name}`);
+    logScheduler.info('提醒触发', {
+      reminderId: reminder.id,
+      name: reminder.name,
+      cronExpr: reminder.cronExpr
+    });
+    const historyRecord = historyStore.append({
+      reminderId: reminder.id,
+      name: reminder.name,
+      content: reminder.content,
+      type: 'normal',
+      plannedAt: now,
+      firedAt: now,
+      jumpUrl: reminder.jumpUrl
+    }, loadConfig().historyLimit);
     notifyUser({
       title: '🕒 定时提醒',
       message: reminder.content,
       ...getIconOption()
-    }, reminder.jumpUrl);
+    }, reminder.jumpUrl, historyRecord && historyRecord.id);
     // 更新最后触发时间戳并持久化
     const list = JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8')).map(migrateReminderFields);
     const idx = _.findIndex(list, { id: reminder.id });
@@ -636,7 +741,32 @@ function contentTypeOf(ext) {
 let activePort = 0;
 let server = null;
 
+// 请求关联 ID：优先复用调用方传入的 X-Request-Id，否则本地生成，便于串联同一次请求的多条日志
+function resolveRequestId(req) {
+  const headerValue = req.headers && req.headers['x-request-id'];
+  if (headerValue && String(headerValue).length <= 64) return String(headerValue);
+  return logging.createRequestId('req');
+}
+
 function handleRequest(req, res) {
+  // 访问日志：请求结束时统一记录方法、路径、状态码与耗时
+  const startedAt = Date.now();
+  const requestId = resolveRequestId(req);
+  res.setHeader('X-Request-Id', requestId);
+  res.on('finish', () => {
+    const urlPath = String(req.url || '').split('?')[0];
+    const meta = {
+      reqId: requestId,
+      method: req.method,
+      path: urlPath,
+      status: res.statusCode,
+      durationMs: Date.now() - startedAt
+    };
+    // 接口记 info，静态资源记 debug，避免页面资源刷屏
+    if (urlPath.indexOf('/api/') === 0) logHttp.info('接口请求完成', meta);
+    else logHttp.debug('静态资源请求完成', meta);
+  });
+
   // 允许跨域
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
@@ -654,6 +784,14 @@ function handleRequest(req, res) {
   // 全局设置页面路由
   if (req.url === '/config' || req.url.startsWith('/config.html')) {
     const html = fs.readFileSync(path.join(__dirname, 'public', 'config.html'));
+    res.setHeader('Content-Type', 'text/html;charset=utf-8');
+    return res.end(html);
+  }
+
+  // 历史记录页面路由（支持 ?reminderId=xxx 只看单条提醒）
+  const pathname = req.url.split('?')[0];
+  if (pathname === '/history' || pathname === '/history.html') {
+    const html = fs.readFileSync(path.join(__dirname, 'public', 'history.html'));
     res.setHeader('Content-Type', 'text/html;charset=utf-8');
     return res.end(html);
   }
@@ -693,6 +831,7 @@ function handleRequest(req, res) {
         trayError: lastTrayError,
         dataDir: DATA_DIR,
         configPath: CONFIG_PATH,
+        logDir: LOG_DIR,
         mode: process.pkg ? 'exe' : 'dev'
       }
     });
@@ -713,7 +852,7 @@ function handleRequest(req, res) {
           throw new Error('配置必须是 JSON 对象');
         }
       } catch (e) {
-        console.error('保存配置失败:', e.message);
+        logConfig.warn('保存配置失败，请求体不是合法 JSON 对象', { err: e });
         return sendJson(res, { code: -1, msg: '配置格式不正确' }, 500);
       }
 
@@ -781,7 +920,7 @@ function handleRequest(req, res) {
           reason: result.reason
         });
       }).catch(e => {
-        console.warn('切换端口异常:', e.message);
+        logConfig.error('切换端口异常', { err: e, targetPort: finalConfig.webPort });
         finalConfig.webPort = oldConfig.webPort;
         saveConfig(finalConfig);
         finish({ ok: false, port: activePort, changed: false, reason: e.message });
@@ -833,13 +972,16 @@ function handleRequest(req, res) {
         if (newReminder.enabled) startTask(newReminder);
         else stopTask(newReminder.id);
 
-        console.log(
-          `${isEdit ? '更新' : '新增'}提醒: ${newReminder.name}` +
-          ` (id=${newReminder.id}, 启用=${newReminder.enabled}, ${newReminder.cronExpr})`
-        );
+        logStore.info('提醒已保存', {
+          action: isEdit ? 'update' : 'create',
+          reminderId: newReminder.id,
+          name: newReminder.name,
+          cronExpr: newReminder.cronExpr,
+          enabled: !!newReminder.enabled
+        });
         sendJson(res, { code: 0, data: newReminder });
       } catch (e) {
-        console.error('保存提醒失败:', e);
+        logStore.error('保存提醒失败', { err: e });
         sendJson(res, { code: -1, msg: '保存失败' }, 500);
       }
     });
@@ -852,7 +994,7 @@ function handleRequest(req, res) {
     let list = JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8')).map(migrateReminderFields);
     const index = _.findIndex(list, item => item.id === id && !item.deleted);
     if (index === -1) {
-      console.warn(`删除提醒失败：未找到可删除的提醒 (${id})`);
+      logStore.warn('删除提醒失败：未找到可删除的提醒', { reminderId: id });
       return sendJson(res, { code: -1, msg: '提醒不存在或已删除' }, 404);
     }
     const removed = list[index];
@@ -860,8 +1002,44 @@ function handleRequest(req, res) {
     removed.enabled = false;
     saveReminders(list);
     stopTask(removed.id);
-    console.log(`逻辑删除提醒: ${removed.name} (id=${removed.id})`);
+    logStore.info('提醒已逻辑删除', { reminderId: removed.id, name: removed.name });
     return sendJson(res, { code: 0, data: { deleted: 1, id: removed.id } });
+  }
+
+  // API接口：历史记录分页查询（before 为上一页最后一条记录的 id，空表示没有更多）
+  if (pathname === '/api/history' && req.method === 'GET') {
+    const q = querystring.parse(req.url.split('?')[1] || '');
+    const result = historyStore.query({
+      limit: q.limit,
+      before: q.before,
+      reminderId: q.reminderId,
+      type: q.type,
+      status: q.status,
+      from: q.from,
+      to: q.to,
+      keyword: q.keyword
+    });
+    return sendJson(res, { code: 0, data: result.list, nextBefore: result.nextBefore });
+  }
+
+  // API接口：历史记录统计（与查询同一套过滤口径，from/to 为毫秒时间戳）
+  if (pathname === '/api/history/stats' && req.method === 'GET') {
+    const q = querystring.parse(req.url.split('?')[1] || '');
+    const data = historyStore.stats({
+      reminderId: q.reminderId,
+      type: q.type,
+      from: q.from,
+      to: q.to,
+      keyword: q.keyword
+    });
+    return sendJson(res, { code: 0, data: data });
+  }
+
+  // API接口：清空历史记录（物理清空、不可恢复，前端必须二次确认）
+  if (pathname === '/api/history' && req.method === 'DELETE') {
+    const removedCount = historyStore.clear();
+    logHistory.info('历史记录已清空', { removed: removedCount });
+    return sendJson(res, { code: 0, data: { cleared: removedCount } });
   }
 
   res.statusCode = 404;
@@ -872,6 +1050,11 @@ function handleRequest(req, res) {
 function listenOn(port) {
   return new Promise((resolve, reject) => {
     const s = http.createServer(handleRequest);
+    // 客户端连接异常（如浏览器提前断开）只记录，不影响监听
+    s.on('clientError', (err, socket) => {
+      logHttp.warn('HTTP 客户端连接异常', { err: err });
+      try { socket.destroy(); } catch (e) { /* 已关闭 */ }
+    });
     s.once('error', reject);
     s.listen(port, () => {
       s.removeListener('error', reject);
@@ -887,7 +1070,7 @@ async function switchPort(newPort) {
   try {
     next = await listenOn(newPort);
   } catch (e) {
-    console.warn(`端口 ${newPort} 监听失败:`, e.message);
+    logConfig.warn('端口监听失败', { port: newPort, err: e });
     return { ok: false, port: activePort, reason: `端口 ${newPort} 不可用: ${e.message}` };
   }
   const old = server;
@@ -895,7 +1078,7 @@ async function switchPort(newPort) {
   const prevPort = activePort;
   activePort = newPort;
   if (old) old.close();
-  console.log(`服务端口已切换: ${prevPort} -> ${newPort}`);
+  logConfig.info('服务端口已切换', { previousPort: prevPort, currentPort: newPort });
   return { ok: true, port: newPort, previous: prevPort };
 }
 
@@ -904,10 +1087,21 @@ async function main() {
   initDataStore();
   const config = loadConfig();
 
+  log.info('进程启动', {
+    app: 'win7-tiny-reminder',
+    version: APP_VERSION,
+    pid: process.pid,
+    node: process.version,
+    platform: process.platform + '/' + os.release(),
+    packaged: !!process.pkg,
+    dataDir: DATA_DIR,
+    logDir: LOG_DIR
+  });
+
   // 开机自启配置在启动时同步一次，避免注册表与配置不一致
   const autoStartResult = applyAutoStart(config.autoStart);
   if (autoStartResult.ok && !autoStartResult.skipped) {
-    console.log(`开机自启: ${config.autoStart ? '已启用' : '已关闭'}`);
+    logConfig.info('开机自启状态已同步', { enabled: !!config.autoStart });
   }
 
   loadAllTasks();
@@ -923,26 +1117,29 @@ async function main() {
     activePort = startPort;
   } catch (e) {
     if (startPort !== DEFAULT_PORT) {
-      console.warn(`端口 ${startPort} 被占用，回退到默认端口 ${DEFAULT_PORT}`);
+      logConfig.warn('端口被占用，回退到默认端口', { requestedPort: startPort, fallbackPort: DEFAULT_PORT });
       server = await listenOn(DEFAULT_PORT);
       activePort = DEFAULT_PORT;
     } else {
       throw e;
     }
   }
-  console.log(`提醒服务已启动，提醒配置页: http://localhost:${activePort}`);
-  console.log(`全局设置页: http://localhost:${activePort}/config`);
+  log.info('提醒服务已启动', {
+    port: activePort,
+    configPage: 'http://localhost:' + activePort,
+    settingsPage: 'http://localhost:' + activePort + '/config'
+  });
 
   // 按配置驻留托盘：打包 exe 时助手会隐藏控制台窗口，双击图标可回到配置页
   if (config.startMinimizedToTray) {
     const trayResult = startTray(activePort);
     if (!trayResult.ok) {
-      console.warn('最小化到托盘失败:', trayResult.reason);
+      logTray.warn('最小化到托盘失败', { reason: trayResult.reason });
     }
   }
 }
 
 main().catch(e => {
-  console.error('服务启动失败:', e.message);
+  log.error('服务启动失败', { err: e });
   process.exit(1);
 });

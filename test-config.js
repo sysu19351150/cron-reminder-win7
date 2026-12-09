@@ -302,23 +302,23 @@ async function main() {
     });
     const mutedId = rMuted.json.data.id;
     await sleep(3000);
-    check(s1.hasLog(/触发提醒: 静音测试/), '秒级任务按时触发（调度正常）');
-    check(s1.hasLog(/\[静音\] 已跳过通知: .*静音测试|\[静音\] 已跳过通知: 🕒 定时提醒 - 静音期间不应弹气泡/),
+    check(s1.hasLog(/提醒触发 .*name="静音测试"/), '秒级任务按时触发（调度正常）');
+    check(s1.hasLog(/全局静音，已跳过通知 .*message="静音期间不应弹气泡"/),
       'muted=true 时通知被拦截并留下日志', s1.logs.slice(-6).join(' | '));
 
     // 先删掉秒级任务并等它彻底停下，再取基准值，
     // 否则删除瞬间可能还有一次已排队的触发落进拦截日志，造成假失败
     await request(portA, 'DELETE', '/api/reminders/' + mutedId);
     await sleep(1500);
-    const beforeUnmuted = s1.countLog(/\[静音\] 已跳过通知/);
+    const beforeUnmuted = s1.countLog(/全局静音，已跳过通知/);
     await request(portA, 'POST', '/api/config', { muted: false });
     const rLoud = await request(portA, 'POST', '/api/reminders', {
       name: '对照测试', cronExpr: '*/2 * * * * *', content: '静音关闭后的对照通知', enabled: true
     });
     const loudId = rLoud.json.data.id;
     await sleep(4000);
-    check(s1.hasLog(/触发提醒: 对照测试/), 'muted=false 时任务照常触发');
-    const afterUnmuted = s1.countLog(/\[静音\] 已跳过通知/);
+    check(s1.hasLog(/提醒触发 .*name="对照测试"/), 'muted=false 时任务照常触发');
+    const afterUnmuted = s1.countLog(/全局静音，已跳过通知/);
     check(afterUnmuted === beforeUnmuted,
       '关闭静音后不再产生拦截记录，通知真实发出',
       'before=' + beforeUnmuted + ' after=' + afterUnmuted);
@@ -340,7 +340,7 @@ async function main() {
     }
     check(oldClosed, '旧端口已关闭');
     check(readConfigFile(dirA).webPort === portB, '新端口已写入 config.json');
-    check(s1.hasLog(new RegExp('服务端口已切换: ' + portA + ' -> ' + portB)), '切换有日志留痕');
+    check(s1.hasLog(new RegExp('服务端口已切换 previousPort=' + portA + ' currentPort=' + portB)), '切换有日志留痕');
 
     // 端口被占用 -> 回滚（自己占一个端口，不依赖外部环境）
     const blocker = net.createServer();
@@ -401,8 +401,8 @@ async function main() {
     servers.push(s4);
     await waitForApi(port4c);
     await sleep(1200);
-    check(s4.hasLog(/补提醒触发: 补提醒用例/), 'maxCatchupHours=48 且窗口内的提醒会补发');
-    check(s4.hasLog(/\[静音\] 已跳过通知: 📌 补提醒/), '补提醒同样受静音开关约束');
+    check(s4.hasLog(/补提醒触发 .*name="补提醒用例"/), 'maxCatchupHours=48 且窗口内的提醒会补发');
+    check(s4.hasLog(/全局静音，已跳过通知 .*title="📌 补提醒/), '补提醒同样受静音开关约束');
     const catchupFile = JSON.parse(fs.readFileSync(path.join(dirB, 'reminders.json'), 'utf-8'));
     check(catchupFile[0].lastCatchupTimestamp > now - 90 * 1000, '补发后 lastCatchupTimestamp 已更新');
     await s4.stop();
@@ -442,7 +442,7 @@ async function main() {
     await waitForApi(port4e);
     await sleep(1200);
     check(sE1.countLog(/补提醒触发/) === 1, '确实错过时只补一条最近的点', String(sE1.countLog(/补提醒触发/)));
-    check(sE1.hasLog(/补提醒触发: 真错过用例/), '补提醒指向正确的提醒');
+    check(sE1.hasLog(/补提醒触发 .*name="真错过用例"/), '补提醒指向正确的提醒');
     const fileE = readReminders(dirE)[0];
     check(fileE.lastCatchupTimestamp > anchorE && fileE.lastCatchupTimestamp <= nowE,
       '补提醒后基准推进到那个错过点', String(fileE.lastCatchupTimestamp));
@@ -602,6 +602,16 @@ async function main() {
     const rawAfterDel = readReminders(dirI).find(i => i.id === 'rem_t1');
     check(!!rawAfterDel && rawAfterDel.deleted === true && rawAfterDel.enabled === false,
       '文件里仍保留该条，标记 deleted=true、enabled=false', JSON.stringify(rawAfterDel));
+
+    /* ============ 8. historyLimit（历史记录容量）归一化 ============ */
+    console.log('\n[8] 校验 historyLimit（历史记录容量）');
+    const cfgH = await request(portI, 'GET', '/api/config');
+    check(cfgH.json.data.historyLimit === 1000, '缺省配置自动补全 historyLimit=1000', JSON.stringify(cfgH.json.data));
+    const hLow = await request(portI, 'POST', '/api/config', { historyLimit: 50 });
+    check(hLow.json.data.historyLimit === 100, 'historyLimit 低于下限夹到 100', String(hLow.json.data.historyLimit));
+    const hHigh = await request(portI, 'POST', '/api/config', { historyLimit: 99999 });
+    check(hHigh.json.data.historyLimit === 10000, 'historyLimit 高于上限夹到 10000', String(hHigh.json.data.historyLimit));
+    check(readConfigFile(dirI).historyLimit === 10000, 'historyLimit 已写入 config.json');
     await sI.stop();
   } catch (e) {
     console.error('\n测试脚本异常:', e);
