@@ -578,6 +578,31 @@ async function main() {
     // 主程序退出（模拟直接关闭控制台/被结束进程）时，托盘图标应自行消失
     await sH.stop();
     check(await waitPidGone(trayPid3, 10000), '主程序退出后托盘助手自动退出', 'pid=' + trayPid3);
+
+    /* ============ 7. 逻辑删除（软删除：保留数据，仅从列表隐藏并停用） ============ */
+    console.log('\n[7] 校验逻辑删除');
+    const dirI = makeDir('i');
+    const portI = await freePort();
+    seedDir(dirI, { muted: true, notificationDuration: 5, maxCatchupHours: 48, webPort: portI, autoStart: false, enableCatchupCheck: true }, [{
+      id: 'rem_t1', name: '逻辑删除用例', cronExpr: '0 0 0 1 1 *', content: '软删除', enabled: true,
+      lastFiredTimestamp: Date.now(), lastCatchupTimestamp: Date.now(), jumpUrl: ''
+    }]);
+    const sI = new Server(dirI, portI);
+    servers.push(sI);
+    await waitForApi(portI);
+
+    const delRes = await request(portI, 'DELETE', '/api/reminders/rem_t1');
+    check(delRes.json && delRes.json.code === 0 && delRes.json.data && delRes.json.data.deleted === 1,
+      '逻辑删除接口返回成功', JSON.stringify(delRes.json));
+
+    const listAfter = await request(portI, 'GET', '/api/reminders');
+    check(Array.isArray(listAfter.json) && listAfter.json.every(i => i.id !== 'rem_t1'),
+      '删除后 GET 列表不再返回该提醒', JSON.stringify(listAfter.json));
+
+    const rawAfterDel = readReminders(dirI).find(i => i.id === 'rem_t1');
+    check(!!rawAfterDel && rawAfterDel.deleted === true && rawAfterDel.enabled === false,
+      '文件里仍保留该条，标记 deleted=true、enabled=false', JSON.stringify(rawAfterDel));
+    await sI.stop();
   } catch (e) {
     console.error('\n测试脚本异常:', e);
     for (const s of servers) {

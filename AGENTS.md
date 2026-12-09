@@ -15,7 +15,7 @@ node test-init.js  # 可选：生成 3 条测试提醒数据
 npm run test:config        # 源码模式跑全局配置/托盘生效性检查
 npm run test:config:exe    # 同一套检查跑打包后的 exe
 npm run test:preview       # 校验前端「接下来 5 次触发时间」计算
-npm run build      # pkg 打包为单文件 dist/reminder-server.exe（node16-win-x64）
+npm run build      # pkg 打包为单文件 dist/reminder-server.exe（node12-win-x64）
 ```
 
 ## 架构与关键文件
@@ -27,7 +27,7 @@ npm run build      # pkg 打包为单文件 dist/reminder-server.exe（node16-wi
 | `public/cron-editor.js/.css` | 6 维度图形化 Cron 编辑器（历史例外，不新拆文件） | 改表达式生成规则时要同步 `setValue` 回填与预览 |
 | `assets/tray.ps1` | 托盘助手：PowerShell 2.0 + WinForms NotifyIcon，负责隐藏控制台、托盘菜单、退出 | 必须保持 PS2 兼容；经 pkg assets 打进 exe，运行时释放到临时目录 |
 | `产品设计原型文档.md` | 完整产品设计 + 分优先级路线图（P0~P3） | 权威规格来源 |
-| `package.json` | 依赖、scripts、pkg 打包配置（assets 含 public、assets 与 notifu.exe） | Win7 打包用 node16 目标 |
+| `package.json` | 依赖、scripts、pkg 打包配置（assets 含 public、assets 与 notifu.exe） | Win7 打包用 node12 目标 |
 | `test-init.js` | 一次性写入 3 条测试提醒 | 会覆盖 `data/reminders.json` |
 | `test-cron-preview.js` | 从 `index.html` 提取预览引擎并校验与 node-cron 一致 | 改预览算法/标记块时同步维护 |
 | `data/*.json` | 运行时数据，已被 `.gitignore` 忽略 | 首次运行自动生成 |
@@ -82,7 +82,7 @@ node-cron 使用 6 段：`秒 分 时 日 月 周`（周：0 或 7 = 周日，1=
 前端零框架、不引入 cron-parser 等库。「接下来 5 次触发时间」由 `index.html` 内自写的 `CronPreview` 纯 JS 实现（`CRON_PREVIEW_START/END` 标记块），支持 `*`、区间、步长、列表、英文月/周名，最多向后搜索 50 年；其语义必须与 node-cron 保持一致，由 `npm run test:preview` 校验。新增依赖需评估体积与 Win7 兼容性。
 
 ### 7. Windows 7 兼容约束
-- 打包目标 `node16-win-x64`（Node 16 是最后原生支持 Win7 的版本）。
+- 打包目标 `node12-win-x64`（Node 12 是最后原生支持 Win7 的版本）。
 - 不使用 Win8+ 专属 API；通知走 `node-notifier` 的 vendor notifu.exe。
 - 数据默认放程序同级目录，避免 UAC 虚拟重定向。
 
@@ -96,9 +96,9 @@ node-cron 使用 6 段：`秒 分 时 日 月 周`（周：0 或 7 = 周日，1=
 - 托盘菜单：打开提醒配置（`/`）、全局设置（`/config`）、退出程序（结束服务进程）；双击图标打开提醒配置。
 - 测试隔离：`REMINDER_TRAY_DISABLE=1` 时 `startTray` 直接返回 skipped；`test-config.js` 默认给所有临时实例加这个变量，只有托盘用例显式传 `0`。
 
-## 当前实现状态（对照路线图）
-- ✅ P0 核心：服务常驻、秒级调度、原生通知、JSON 持久化、增删改查、pkg 打包。
-- ✅ v2.0 图形化定时配置：6 维度标签页编辑器（`*` / 区间 / 步长 / 多选），并实时显示「接下来 5 次触发时间」（37 项断言，`npm run test:preview`）。
-- ✅ v3.0 全局设置页：静音、气泡时长、补提醒开关与回溯时长、端口热切换、开机自启，全部字段后端真实读取并生效。
-- ✅ v3.1 启动时最小化到系统托盘：`startMinimizedToTray` 默认开启；配置页即时启停，打包 exe 启动后隐藏控制台、双击/右键菜单可用，端口切换自动更新链接，主进程退出后助手自行清理。源码与 exe 各覆盖 72 项断言（`npm run test:config` / `npm run test:config:exe`）。
-- ⏳ 待办（详见 `产品设计原型文档.md` 第六~十节）：历史记录、提示音、「稍后提醒」、托盘图标随静音变灰（P2）等。
+## 当前实现状态（对照路线图，版本命名与 `产品设计原型文档.md` 第八节一致）
+- ✅ v1.0 核心版：服务常驻、秒级调度、原生通知、JSON 原子化持久化、增删改查、通知点击跳转、pkg 打包（`node12-win-x64`）。
+- ✅ v1.5 增强版：系统托盘驻留 + 开机自启；并额外交付全局设置页（静音、气泡时长、补提醒开关与回溯时长、端口热切换、启动最小化托盘）。
+- ✅ v2.0 图形化版（部分）：6 维度标签页编辑器（`*` / 区间 / 步长 / 多选），并实时显示「接下来 5 次触发时间」（37 项断言，`npm run test:preview`）。
+- ✅ v2.5 补提醒（部分）：关机补提醒机制（`enableCatchupCheck` 开关 + `maxCatchupHours` 回溯窗口，启动时单条补发错过的点）。托盘与全局配置在源码/exe 各覆盖 72 项断言（`npm run test:config` / `npm run test:config:exe`）。
+- ⏳ 待办（详见 `产品设计原型文档.md` 第八节与第十节）：提示音、历史记录、「稍后提醒」、托盘图标随静音变灰、周/月日历视图配置等。

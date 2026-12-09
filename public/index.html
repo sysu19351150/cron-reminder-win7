@@ -965,6 +965,33 @@
         </div>`.trim();
     }
 
+    /* 列表项「接下来 3 次触发时间」：与预览引擎同一套 CronPreview 计算 */
+    function buildNextTimesRow(cronExpr) {
+      const expr = String(cronExpr == null ? '' : cronExpr).trim();
+      if (!expr) return '';
+      let dates;
+      try {
+        dates = CronPreview.next(expr, 3);
+      } catch (e) {
+        return '';
+      }
+      if (!dates || !dates.length) return '';
+      const now = new Date();
+      const chips = dates.map(function (d, index) {
+        const info = formatPreviewDate(d, now);
+        return '<span class="cron-preview-item" title="' + esc(info.full) + '">' +
+          '<span class="cron-preview-index">' + (index + 1) + '</span>' +
+          '<span class="cron-preview-when">' + esc(info.label) + ' <b>' + esc(info.time) + '</b></span>' +
+          '<span class="cron-preview-date">' + esc(info.date) + '</span>' +
+          '</span>';
+      });
+      return `
+        <div class="item-row">
+          <span class="k">接下来</span>
+          <span class="v"><span class="cron-preview-list">${chips.join('')}</span></span>
+        </div>`.trim();
+    }
+
     async function loadList() {
       const container = document.getElementById('list');
       try {
@@ -994,6 +1021,7 @@
               <span class="k">内容</span>
               <span class="v">${esc(item.content)}</span>
             </div>
+            ${buildNextTimesRow(item.cronExpr)}
             ${buildJumpRow(item.jumpUrl)}
             <div class="item-actions">
               <button class="btn btn-default btn-sm" data-act="edit" data-id="${esc(item.id)}">编辑</button>

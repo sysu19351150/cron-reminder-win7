@@ -6,6 +6,7 @@ const _ = require('lodash');
 const cron = require('node-cron');
 const notifierLib = require('node-notifier');
 const os = require('os');
+const { findLastMissedTriggerPoint } = require('./cron-catchup');
 
 // 数据文件路径：打包成 exe 后 __dirname 指向只读快照，运行时数据统一放到 exe 同级目录
 // REMINDER_DATA_DIR 仅用于自动化测试时把数据隔离到临时目录
@@ -153,68 +154,7 @@ function formatTime(timestamp) {
   return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-// 解析6段cron表达式，返回各段配置
-function parseCronExpr(expr) {
-  const parts = expr.split(' ');
-  if (parts.length !== 6) return null;
-  return {
-    second: parts[0],
-    minute: parts[1],
-    hour: parts[2],
-    dayOfMonth: parts[3],
-    month: parts[4],
-    dayOfWeek: parts[5]
-  };
-}
-
-// 检查某个时间点是否匹配给定的cron配置
-function timeMatchesCron(date, cronConfig) {
-  const s = date.getSeconds();
-  const m = date.getMinutes();
-  const h = date.getHours();
-  const dom = date.getDate();
-  const mon = date.getMonth() + 1;
-  const dow = date.getDay(); // 0=周日
-
-  const matchPart = (val, pattern) => {
-    if (pattern === '*') return true;
-    if (pattern.startsWith('*/')) {
-      const step = parseInt(pattern.slice(2), 10);
-      return val % step === 0;
-    }
-    if (pattern.includes(',')) return pattern.split(',').some(p => matchPart(val, p));
-    if (pattern.includes('-')) {
-      const [start, end] = pattern.split('-').map(Number);
-      return val >= start && val <= end;
-    }
-    return parseInt(pattern, 10) === val;
-  };
-
-  return matchPart(s, cronConfig.second) &&
-         matchPart(m, cronConfig.minute) &&
-         matchPart(h, cronConfig.hour) &&
-         matchPart(dom, cronConfig.dayOfMonth) &&
-         matchPart(mon, cronConfig.month) &&
-         matchPart(dow, cronConfig.dayOfWeek);
-}
-
-// 回溯查找 (fromTime, toTime) 区间内所有匹配 cron 的触发点
-// 起点是开区间：fromTime 这一秒正是“上一次已经触发过”的时刻，再算进来就会重复补发
-function findMissedTriggerPoints(cronExpr, fromTime, toTime) {
-  const cronConfig = parseCronExpr(cronExpr);
-  if (!cronConfig) return [];
-  const points = [];
-  // 按秒遍历，最大回溯窗口限制为7天避免性能问题
-  const maxWindow = 7 * 24 * 3600 * 1000;
-  const earliest = Math.max(fromTime + 1000, toTime - maxWindow);
-  // 对齐到整秒，避免起点带毫秒导致逐秒步进错位
-  let t = Math.ceil(earliest / 1000) * 1000;
-  while (t < toTime) {
-    if (timeMatchesCron(new Date(t), cronConfig)) points.push(t);
-    t += 1000;
-  }
-  return points;
-}
+// cron 补提醒的解析与定位逻辑已抽到 cron-catchup.js（便于单元测试）
 
 // 初始化数据目录和文件
 function initDataStore() {
@@ -546,7 +486,25 @@ function migrateReminderFields(reminder) {
   if (typeof reminder.jumpUrl !== 'string') {
     reminder.jumpUrl = '';
   }
+  if (typeof reminder.deleted !== 'boolean') {
+    reminder.deleted = false;
+  }
   return reminder;
+}
+
+// 生成不重复的提醒 id：取已有 rem_N 的最大数字 + 1。
+// 不能用 _.uniqueId：它是进程内计数器，服务重启会清零，与磁盘上已存的 rem_N 撞号，
+// 会导致列表里出现重复 id，删除时一次误删多条。
+function generateReminderId(list) {
+  let max = 0;
+  (list || []).forEach(item => {
+    const m = /^rem_(\d+)$/.exec(String(item && item.id || ''));
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (n > max) max = n;
+    }
+  });
+  return 'rem_' + (max + 1);
 }
 
 // 执行补提醒通知
@@ -577,7 +535,7 @@ function runCatchupCheck() {
   let hasChanges = false;
 
   reminders.forEach(reminder => {
-    if (!reminder.enabled) return;
+    if (reminder.deleted || !reminder.enabled) return;
 
     // 回溯起点取上次实际触发和上次补提醒的较大值
     let anchor = Math.max(reminder.lastCatchupTimestamp || 0, reminder.lastFiredTimestamp || 0);
@@ -596,11 +554,9 @@ function runCatchupCheck() {
     // 只回溯到最大回溯窗口：更早的点不补，但窗口内的点仍要补，不能整条跳过
     if (anchor < windowStart) anchor = windowStart;
 
-    const missedPoints = findMissedTriggerPoints(reminder.cronExpr, anchor, scanEnd);
-    if (missedPoints.length === 0) return;
+    const lastMissed = findLastMissedTriggerPoint(reminder.cronExpr, anchor, scanEnd);
+    if (lastMissed == null) return;
 
-    // 只处理最后一个错过的触发点，避免一次性弹出大量通知打扰用户
-    const lastMissed = missedPoints[missedPoints.length - 1];
     fireCatchupNotification(reminder, lastMissed);
     // 补过就把基准推进到该点，下次启动不会再补同一秒
     reminder.lastCatchupTimestamp = lastMissed;
@@ -619,7 +575,7 @@ function loadAllTasks() {
   // 先执行回溯检查，拿到带完整字段的提醒列表
   const reminders = runCatchupCheck();
   reminders.forEach(reminder => {
-    if (reminder.enabled) startTask(reminder);
+    if (reminder.enabled && !reminder.deleted) startTask(reminder);
   });
   console.log(`已加载 ${reminders.length} 条提醒规则`);
 }
@@ -836,7 +792,9 @@ function handleRequest(req, res) {
 
   // API接口：获取所有提醒
   if (req.url === '/api/reminders' && req.method === 'GET') {
-    const list = JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8')).map(migrateReminderFields);
+    const list = JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8'))
+      .map(migrateReminderFields)
+      .filter(item => !item.deleted);
     return sendJson(res, list);
   }
 
@@ -853,6 +811,7 @@ function handleRequest(req, res) {
       try {
         const newReminder = migrateReminderFields(JSON.parse(body));
         const list = JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8')).map(migrateReminderFields);
+        const isEdit = !!newReminder.id;
         
         if (newReminder.id) {
           // 编辑模式
@@ -866,7 +825,7 @@ function handleRequest(req, res) {
           const now = Date.now();
           newReminder.lastFiredTimestamp = now;
           newReminder.lastCatchupTimestamp = now;
-          newReminder.id = _.uniqueId('rem_');
+          newReminder.id = generateReminderId(list);
           list.push(newReminder);
         }
 
@@ -874,6 +833,10 @@ function handleRequest(req, res) {
         if (newReminder.enabled) startTask(newReminder);
         else stopTask(newReminder.id);
 
+        console.log(
+          `${isEdit ? '更新' : '新增'}提醒: ${newReminder.name}` +
+          ` (id=${newReminder.id}, 启用=${newReminder.enabled}, ${newReminder.cronExpr})`
+        );
         sendJson(res, { code: 0, data: newReminder });
       } catch (e) {
         console.error('保存提醒失败:', e);
@@ -883,14 +846,22 @@ function handleRequest(req, res) {
     return;
   }
 
-  // API接口：删除
+  // API接口：逻辑删除（标记 deleted=true 并停用，不物理移除，保留历史数据）
   if (req.url.startsWith('/api/reminders/') && req.method === 'DELETE') {
     const id = req.url.split('/').pop();
-    let list = JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8'));
-    list = _.remove(list, item => item.id !== id);
+    let list = JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8')).map(migrateReminderFields);
+    const index = _.findIndex(list, item => item.id === id && !item.deleted);
+    if (index === -1) {
+      console.warn(`删除提醒失败：未找到可删除的提醒 (${id})`);
+      return sendJson(res, { code: -1, msg: '提醒不存在或已删除' }, 404);
+    }
+    const removed = list[index];
+    removed.deleted = true;
+    removed.enabled = false;
     saveReminders(list);
-    stopTask(id);
-    return res.end(JSON.stringify({ code: 0 }));
+    stopTask(removed.id);
+    console.log(`逻辑删除提醒: ${removed.name} (id=${removed.id})`);
+    return sendJson(res, { code: 0, data: { deleted: 1, id: removed.id } });
   }
 
   res.statusCode = 404;
