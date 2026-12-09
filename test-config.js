@@ -148,7 +148,9 @@ class Server {
         REMINDER_PORT: String(port),
         // 默认禁用托盘，避免几十个临时实例各弹一个托盘图标；
         // 托盘用例会显式传 REMINDER_TRAY_DISABLE: '0' 打开
-        REMINDER_TRAY_DISABLE: '1'
+        REMINDER_TRAY_DISABLE: '1',
+        // 提示音同理：测试只在断言层面验证，不真的调用 PowerShell 播放
+        REMINDER_SOUND_DISABLE: '1'
       }, extraEnv || {})
     });
     const collect = chunk => {
@@ -245,6 +247,8 @@ async function main() {
     check(cfg0.muted === false && cfg0.enableCatchupCheck === true && cfg0.autoStart === false,
       '默认布尔配置项正确', JSON.stringify(cfg0));
     check(cfg0.startMinimizedToTray === true, 'startMinimizedToTray 默认开启', String(cfg0.startMinimizedToTray));
+    check(cfg0.soundEnabled === true && cfg0.soundMode === 'system' && cfg0.soundFile === 'windows-notify',
+      '提示音默认开启、走系统通知音', JSON.stringify({ soundEnabled: cfg0.soundEnabled, soundMode: cfg0.soundMode, soundFile: cfg0.soundFile }));
     check(cfg0.notificationDuration === 5 && cfg0.maxCatchupHours === 48 && cfg0.webPort === 28765,
       '默认数值配置项正确（webPort 默认 28765，测试用环境变量覆盖监听端口）', JSON.stringify(cfg0));
     check(initial.runtime && initial.runtime.activePort === portA, 'runtime.activePort 与实际监听端口一致', JSON.stringify(initial.runtime));
@@ -265,6 +269,9 @@ async function main() {
     check(pageCfg.text.indexOf('id="startMinimizedToTray"') !== -1 &&
       pageCfg.text.indexOf('最小化到系统托盘') !== -1, '/config 提供「启动时最小化到托盘」开关');
     check(pageCfg.text.indexOf('href="/"') !== -1 && pageCfg.text.indexOf('target="_blank"') === -1, '设置页与主页面在当前标签页内互跳');
+    check(pageCfg.text.indexOf('id="soundEnabled"') !== -1 && pageCfg.text.indexOf('id="soundFile"') !== -1 &&
+      pageCfg.text.indexOf('previewSound') !== -1, '/config 提供提示音开关、音效下拉与试听');
+    check(pageMain.text.indexOf('id="reminderSound"') !== -1, '主页面提供单条提醒的提示音勾选框');
     const pageCfg2 = await request(portA, 'GET', '/config.html');
     check(pageCfg2.status === 200, '/config.html 兼容访问');
 
@@ -275,7 +282,10 @@ async function main() {
       muted: 'yes',
       autoStart: 'false',
       enableCatchupCheck: 'no',
-      startMinimizedToTray: 'off'
+      startMinimizedToTray: 'off',
+      soundEnabled: 'off',
+      soundMode: 'bogus',
+      soundFile: '../../evil.wav'
     });
     check(bad.json && bad.json.code === 0, '提交非法值仍返回 code=0');
     const bd = bad.json.data;
@@ -285,6 +295,9 @@ async function main() {
     check(bd.autoStart === false, '字符串 false 解析为 false（不误判为真）', String(bd.autoStart));
     check(bd.enableCatchupCheck === false, '字符串 no 解析为 false', String(bd.enableCatchupCheck));
     check(bd.startMinimizedToTray === false, '字符串 off 解析为 false', String(bd.startMinimizedToTray));
+    check(bd.soundEnabled === false, '字符串 off 解析为提示音关闭', String(bd.soundEnabled));
+    check(bd.soundMode === 'system', '非法音效来源回落 system', String(bd.soundMode));
+    check(bd.soundFile === 'windows-notify', '音效 id 只认白名单（路径注入回落默认）', String(bd.soundFile));
 
     const persisted = readConfigFile(dirA);
     check(persisted.notificationDuration === 5 && persisted.maxCatchupHours === 1 && persisted.muted === true,
@@ -293,6 +306,41 @@ async function main() {
     // 非对象请求体被拒绝
     const badBody = await request(portA, 'POST', '/api/config', [1, 2, 3]);
     check(badBody.status === 500 && badBody.json && badBody.json.code === -1, '数组请求体被拒绝', String(badBody.status));
+
+    /* ============ 1.1 提示音：候选列表 / 试听边界 / 单条开关 ============ */
+    const sounds = await request(portA, 'GET', '/api/sounds');
+    check(sounds.json && sounds.json.code === 0 && Array.isArray(sounds.json.data.sounds),
+      'GET /api/sounds 返回音效候选列表');
+    const soundItems = (sounds.json && sounds.json.data && sounds.json.data.sounds) || [];
+    check(soundItems.length > 0 && soundItems.every(item => typeof item.available === 'boolean' && /\.wav$/.test(item.file)),
+      '候选项带 available 标记且全是 wav', JSON.stringify(soundItems.slice(0, 2)));
+    check(sounds.json.data.supported === true, 'Windows 下 supported=true');
+    check(/Media$/i.test(String(sounds.json.data.soundDir).replace(/\\+$/, '')),
+      '候选目录指向系统 Media', String(sounds.json.data.soundDir));
+
+    const previewNoId = await request(portA, 'POST', '/api/sounds/preview', {});
+    check(previewNoId.status === 400 && previewNoId.json && previewNoId.json.code === -1,
+      '试听缺少 id 返回 400', String(previewNoId.status));
+    const previewUnknown = await request(portA, 'POST', '/api/sounds/preview', { id: 'not-exist' });
+    check(previewUnknown.status === 400, '未知音效试听返回 400', previewUnknown.text);
+    const previewReal = await request(portA, 'POST', '/api/sounds/preview', { id: 'chimes' });
+    check(previewReal.status === 400 &&
+      ['unsupported', 'file-missing', 'busy'].indexOf(previewReal.json.reason) !== -1,
+      '测试实例禁用播放时试听不会真的出声（返回明确 reason）', previewReal.text);
+
+    const withMute = await request(portA, 'POST', '/api/reminders', {
+      name: '静态静音单条', cronExpr: '0 0 3 * * *', content: '这条不出声', enabled: false, soundEnabled: false
+    });
+    check(withMute.json && withMute.json.data && withMute.json.data.soundEnabled === false,
+      '保存提醒时接受 soundEnabled=false', withMute.text);
+    const remList = await request(portA, 'GET', '/api/reminders');
+    const savedMute = (remList.json || []).filter(item => item.name === '静态静音单条')[0];
+    check(savedMute && savedMute.soundEnabled === false, 'GET /api/reminders 回读单条开关');
+    const legacyRem = await request(portA, 'POST', '/api/reminders', {
+      name: '旧数据默认', cronExpr: '0 0 4 * * *', content: '默认出声', enabled: false
+    });
+    check(legacyRem.json && legacyRem.json.data && legacyRem.json.data.soundEnabled === true,
+      '缺字段的提醒默认出声（与全局默认一致）', legacyRem.text);
 
     /* ============ 2. 静音开关是否真的拦住了通知 ============ */
     console.log('\n[2] 校验静音开关（muted）');

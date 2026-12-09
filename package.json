@@ -20,7 +20,8 @@
     "test:config:exe": "node test-config.js --exe dist/reminder-server.exe",
     "test:preview": "node test-cron-preview.js",
     "test:catchup": "node test-cron-catchup.js",
-    "test:history": "node test-history.js"
+    "test:history": "node test-history.js",
+    "test:sound": "node test-sound.js"
   },
   "pkg": {
     "assets": [

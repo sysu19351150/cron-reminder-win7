@@ -10,6 +10,7 @@ const os = require('os');
 const { findLastMissedTriggerPoint } = require('./cron-catchup');
 const logging = require('./logger');
 const historyStore = require('./history');
+const sound = require('./sound');
 
 // 数据文件路径：打包成 exe 后 __dirname 指向只读快照，运行时数据统一放到 exe 同级目录
 // REMINDER_DATA_DIR 仅用于自动化测试时把数据隔离到临时目录
@@ -55,6 +56,7 @@ const logTray = log.child('tray');
 const logConfig = log.child('config');
 const logStore = log.child('store');
 const logHistory = log.child('history');
+const logSound = log.child('sound');
 
 // 历史记录存储：与提醒数据同目录，写盘失败只留日志，绝不阻塞通知与调度
 historyStore.init({ filePath: HISTORY_PATH, logger: logHistory });
@@ -81,7 +83,13 @@ const DEFAULT_CONFIG = {
   // 启动后最小化到系统托盘（打包 exe 时隐藏控制台窗口，只在通知区保留图标）
   startMinimizedToTray: true,
   // 历史记录容量上限（条），超出按时间淘汰最旧记录
-  historyLimit: 1000
+  historyLimit: 1000,
+  // 提示音总开关：默认有声，用户可一键关闭
+  soundEnabled: true,
+  // 音效来源：system=跟随 Windows 声音方案（通知器自己发声）/ builtin=播放下面的系统内置音效 / off=不出声
+  soundMode: 'system',
+  // soundMode=builtin 时选中的音效 id（见 sound.js 的 SOUND_CATALOG）
+  soundFile: 'windows-notify'
 };
 
 // 数值型配置的取值范围，前端配置页与后端校验共用同一套口径
@@ -132,6 +140,70 @@ function createNotifier() {
 
 const notifier = createNotifier();
 
+/* ---------------- 提示音 ---------------- */
+// 播放器是一个独立的 PowerShell 助手：Win7 自带 PowerShell 2.0 + .NET 3.5，
+// System.Media.SoundPlayer 就能播 wav，不需要原生模块（node-speaker 之类打不进 pkg 快照）。
+const SOUND_TEMP_DIR = path.join(os.tmpdir(), 'win7-tiny-reminder-sound');
+const SOUND_SCRIPT_SRC = path.join(__dirname, 'assets', 'play-sound.ps1');
+const SOUND_PLAY_TIMEOUT = 15000;
+const SOUND_DEDUPE_MS = 800;
+
+// 释放 ps1 到临时目录；内容没变就复用，避免每次启动都写盘。
+// PowerShell 2.0 不识别无 BOM 的 UTF-8，中文注释会被按 ANSI 解析而直接报错，所以统一补 BOM。
+function prepareScript(srcPath, tempDir, fileName) {
+  if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
+  let content = fs.readFileSync(srcPath);
+  if (!(content.length >= 3 && content[0] === 0xEF && content[1] === 0xBB && content[2] === 0xBF)) {
+    content = Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), content]);
+  }
+  const dstPath = path.join(tempDir, fileName);
+  let needWrite = true;
+  try {
+    needWrite = !fs.readFileSync(dstPath).equals(content);
+  } catch (e) {
+    needWrite = true;
+  }
+  if (needWrite) fs.writeFileSync(dstPath, content);
+  return dstPath;
+}
+
+let soundScriptPath = '';
+
+// 延迟释放：只有真的要发声时才动盘，全程静音的用户不会多出一个临时目录
+function getSoundScriptPath() {
+  if (soundScriptPath && fs.existsSync(soundScriptPath)) return soundScriptPath;
+  try {
+    soundScriptPath = prepareScript(SOUND_SCRIPT_SRC, SOUND_TEMP_DIR, 'play-sound.ps1');
+    return soundScriptPath;
+  } catch (e) {
+    logSound.warn('释放提示音播放脚本失败', { err: e });
+    return '';
+  }
+}
+
+const soundPlayer = sound.createPlayer({
+  spawn: spawn,
+  scriptPath: getSoundScriptPath,
+  timeoutMs: SOUND_PLAY_TIMEOUT,
+  dedupeMs: SOUND_DEDUPE_MS,
+  logger: logSound,
+  disabled: process.env.REMINDER_SOUND_DISABLE === '1'
+});
+
+// 试听：用户主动点按钮，绕开 soundEnabled / 单条开关，直接播一次。
+// id === 'system' 时播 Windows 默认通知音，对应「系统通知音」模式下气泡实际听起来的效果。
+function previewSound(id) {
+  const filePath = sound.resolveSoundFile(id === 'system' ? sound.DEFAULT_SOUND_ID : id);
+  if (!filePath) {
+    logSound.warn('试听失败：音效文件在当前系统不存在', { soundId: id });
+    return { ok: false, reason: 'file-missing' };
+  }
+  const result = soundPlayer.play(filePath);
+  if (result.ok) logSound.info('试听提示音', { soundId: id, file: path.basename(filePath) });
+  return result;
+}
+
+
 // notifu 气泡必须 wait:true 等待进程退出，才能拿到“点击”结果；
 // 打包后的 exe 统一走 Balloon，不能只按 Win7 判断，否则 Win8+ 上点击事件会丢
 function applyNotifyWait(options) {
@@ -145,14 +217,32 @@ function applyNotifyWait(options) {
   return options;
 }
 
-// 统一的“发通知”出口：静音开关在这里生效，同时负责点击跳转与历史记录状态回填
-function notifyUser(options, jumpUrl, historyId) {
+// 统一的“发通知”出口：静音开关、提示音决策都在这里生效，
+// 同时负责点击跳转与历史记录状态回填。
+// soundPreference：单条提醒自己的开关，false=本条不出声，undefined=跟随全局
+function notifyUser(options, jumpUrl, historyId, soundPreference) {
   const config = loadConfig();
   if (config.muted) {
     logNotify.info('全局静音，已跳过通知', { title: options.title, message: options.message });
     if (historyId) historyStore.update(historyId, { status: 'muted' });
     return false;
   }
+
+  // 提示音：先决策再交给通知器。system 模式让 notifu 自己发声（删掉 /q），
+  // builtin/off 必须让通知器保持静音，否则会和下面的自定义播放叠成双响。
+  const soundPlan = sound.planSound(config, soundPreference);
+  sound.applySoundOptions(options, soundPlan);
+
+  if (soundPlan.mode === 'builtin') {
+    const played = soundPlayer.play(soundPlan.filePath);
+    // busy / duplicate 都是正常节流，不算失败；其余原因要留痕，方便排查“为什么没声音”
+    if (!played.ok && played.reason !== 'busy' && played.reason !== 'duplicate') {
+      logSound.warn('提示音未播放', { reason: played.reason, file: path.basename(soundPlan.filePath) });
+    }
+  } else if (soundPlan.fallbackReason) {
+    logSound.warn('内置音效不可用，已回退为系统通知音', { reason: soundPlan.fallbackReason });
+  }
+
   applyNotifyWait(options);
   notifier.notify(options, (err, res) => {
     if (err) {
@@ -290,6 +380,9 @@ function normalizeConfig(input, base) {
   if ('historyLimit' in src) {
     merged.historyLimit = clampNumber(src.historyLimit, CONFIG_LIMITS.historyLimit, DEFAULT_CONFIG.historyLimit);
   }
+  if ('soundEnabled' in src) merged.soundEnabled = toBool(src.soundEnabled);
+  if ('soundMode' in src) merged.soundMode = sound.normalizeSoundMode(src.soundMode);
+  if ('soundFile' in src) merged.soundFile = sound.normalizeSoundFile(src.soundFile);
   return merged;
 }
 
@@ -517,7 +610,6 @@ async function reconcileAutoStart(enabled) {
 // 否则 PowerShell 2.0 会按 ANSI 解析而报错。
 const TRAY_TEMP_DIR = path.join(os.tmpdir(), 'win7-tiny-reminder-tray');
 const TRAY_SCRIPT_SRC = path.join(__dirname, 'assets', 'tray.ps1');
-const TRAY_SCRIPT_PATH = path.join(TRAY_TEMP_DIR, 'tray.ps1');
 
 let trayProcess = null; // 当前托盘助手子进程
 let trayPort = 0; // 托盘菜单当前指向的端口
@@ -534,19 +626,7 @@ function isTrayActive() {
 
 // 释放托盘脚本到临时目录；内容没变就复用，避免每次启动都写盘
 function prepareTrayScript() {
-  if (!fs.existsSync(TRAY_TEMP_DIR)) fs.mkdirSync(TRAY_TEMP_DIR, { recursive: true });
-  let content = fs.readFileSync(TRAY_SCRIPT_SRC);
-  if (!(content.length >= 3 && content[0] === 0xEF && content[1] === 0xBB && content[2] === 0xBF)) {
-    content = Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), content]);
-  }
-  let needWrite = true;
-  try {
-    needWrite = !fs.readFileSync(TRAY_SCRIPT_PATH).equals(content);
-  } catch (e) {
-    needWrite = true;
-  }
-  if (needWrite) fs.writeFileSync(TRAY_SCRIPT_PATH, content);
-  return TRAY_SCRIPT_PATH;
+  return prepareScript(TRAY_SCRIPT_SRC, TRAY_TEMP_DIR, 'tray.ps1');
 }
 
 // 拉起托盘助手；返回 {ok, active, pid?, reason?}
@@ -671,6 +751,10 @@ function migrateReminderFields(reminder) {
   if (typeof reminder.deleted !== 'boolean') {
     reminder.deleted = false;
   }
+  // 旧数据没有提示音开关：默认出声（与全局默认一致），全局开关仍然优先
+  if (typeof reminder.soundEnabled !== 'boolean') {
+    reminder.soundEnabled = true;
+  }
   return reminder;
 }
 
@@ -709,7 +793,7 @@ function fireCatchupNotification(reminder, triggerTime) {
     title: `📌 补提醒 - ${reminder.name}`,
     message: `原定 ${formatTime(triggerTime).split(' ')[1]} 触发\n${reminder.content}`,
     ...getIconOption()
-  }, reminder.jumpUrl, historyRecord && historyRecord.id);
+  }, reminder.jumpUrl, historyRecord && historyRecord.id, reminder.soundEnabled);
 }
 
 // 启动前执行回溯检查，处理所有错过的提醒
@@ -808,7 +892,7 @@ function startTask(reminder) {
       title: '🕒 定时提醒',
       message: reminder.content,
       ...getIconOption()
-    }, reminder.jumpUrl, historyRecord && historyRecord.id);
+    }, reminder.jumpUrl, historyRecord && historyRecord.id, reminder.soundEnabled);
     // 更新最后触发时间戳并持久化
     const list = JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8')).map(migrateReminderFields);
     const idx = _.findIndex(list, { id: reminder.id });
@@ -1055,6 +1139,51 @@ function handleRequest(req, res) {
         saveConfig(finalConfig);
         finish({ ok: false, port: activePort, changed: false, reason: e.message });
       });
+    });
+    return;
+  }
+
+  // API接口：提示音候选（Windows 自带音效 + 当前配置），设置页用来渲染下拉框
+  if (pathname === '/api/sounds' && req.method === 'GET') {
+    const config = loadConfig();
+    return sendJson(res, {
+      code: 0,
+      data: {
+        sounds: sound.listBuiltinSounds(),
+        current: {
+          soundEnabled: config.soundEnabled,
+          soundMode: config.soundMode,
+          soundFile: config.soundFile
+        },
+        soundDir: sound.getSoundDir(),
+        // 非 Windows 平台没有任何系统音效，前端要给出解释而不是留一个空下拉框
+        supported: process.platform === 'win32'
+      }
+    });
+  }
+
+  // API接口：试听指定音效（服务端播一次，走的是和真实提醒完全相同的播放链路）
+  if (pathname === '/api/sounds/preview' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => {
+      body += chunk;
+      if (body.length > 1024 * 10) req.destroy();
+    });
+    req.on('end', () => {
+      let id = '';
+      try {
+        const parsed = JSON.parse(body || '{}');
+        id = parsed && typeof parsed.id === 'string' ? parsed.id : '';
+      } catch (e) {
+        return sendJson(res, { code: -1, msg: '请求格式不正确' }, 400);
+      }
+      if (!id) return sendJson(res, { code: -1, msg: '缺少音效 id' }, 400);
+      const result = previewSound(id);
+      if (result.ok) return sendJson(res, { code: 0, data: { played: true, soundId: id } });
+      let msg = '试听失败，请查看运行日志';
+      if (result.reason === 'file-missing') msg = '当前系统没有这个音效文件';
+      else if (result.reason === 'busy') msg = '上一次试听还在播放，请稍后再试';
+      return sendJson(res, { code: -1, msg: msg, reason: result.reason }, 400);
     });
     return;
   }

@@ -124,6 +124,32 @@
 
     input[type="number"]:disabled { color: #97a3b4; background: #f7f8fa; }
 
+    select {
+      width: 320px;
+      max-width: 100%;
+      padding: 7px 10px;
+      font-family: inherit;
+      font-size: 14px;
+      color: #333;
+      background: #fff;
+      border: 1px solid #d6dce4;
+      border-radius: 4px;
+      outline: none;
+      transition: border-color .15s, box-shadow .15s;
+    }
+
+    select:focus { border-color: #2d8cf0; box-shadow: 0 0 0 2px rgba(45, 140, 240, .15); }
+    select:disabled { color: #97a3b4; background: #f7f8fa; cursor: not-allowed; }
+
+    .btn-inline {
+      margin-left: 8px;
+      padding: 6px 14px;
+      font-size: 13px;
+      vertical-align: top;
+    }
+
+    .btn-inline:disabled { color: #b6c0cd; border-color: #e3e8ee; cursor: not-allowed; }
+
     .unit {
       margin-left: 6px;
       font-size: 13px;
@@ -298,6 +324,38 @@
         </div>
 
         <div class="form-group">
+          <label>提示音</label>
+          <div class="field">
+            <div class="switch-line">
+              <input id="soundEnabled" type="checkbox">
+              <label for="soundEnabled">到点弹气泡时播放提示音</label>
+            </div>
+            <div class="field-hint">关闭后所有提醒只弹气泡、不出声；全局静音开关优先级更高，静音时既不发通知也不播放。<span class="scope scope-now">即时</span></div>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="soundMode">音效来源</label>
+          <div class="field">
+            <select id="soundMode" onchange="syncSoundControls()">
+              <option value="system">系统通知音（跟随 Windows 声音方案）</option>
+              <option value="builtin">指定 Windows 自带音效</option>
+              <option value="off">不出声，只弹气泡</option>
+            </select>
+            <div class="field-hint">「系统通知音」是 Win7 气泡自带的提示音，改控制面板 → 声音 → 通知 即可全局替换，不产生额外进程。</div>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="soundFile">内置音效</label>
+          <div class="field">
+            <select id="soundFile"></select>
+            <button type="button" class="btn btn-default btn-inline" id="soundPreviewBtn" onclick="previewSound()">试听</button>
+            <div class="field-hint" id="soundHint">音效取自 <span class="mono">%WINDIR%\Media</span>，不额外打包音频；仅「指定 Windows 自带音效」时生效，文件缺失会自动回退系统通知音。</div>
+          </div>
+        </div>
+
+        <div class="form-group">
           <label>关机补提醒</label>
           <div class="field">
             <div class="switch-line">
@@ -460,6 +518,77 @@
       }
     }
 
+    /* ---------- 提示音 ---------- */
+    var soundList = [];
+
+    function setSoundHint(text, isWarn) {
+      var el = document.getElementById('soundHint');
+      el.textContent = text;
+      el.className = 'field-hint' + (isWarn ? ' warn' : '');
+    }
+
+    /* 音效候选：全部来自 %WINDIR%\Media，本机缺失的条目标灰不可选 */
+    async function loadSounds() {
+      var select = document.getElementById('soundFile');
+      try {
+        var res = await fetch('/api/sounds');
+        var payload = await res.json();
+        var data = payload && payload.data ? payload.data : {};
+        soundList = data.sounds || [];
+        select.innerHTML = '';
+        soundList.forEach(function (item) {
+          var opt = document.createElement('option');
+          opt.value = item.id;
+          opt.textContent = item.name + (item.available ? '' : '（本机缺失）');
+          opt.disabled = !item.available;
+          select.appendChild(opt);
+        });
+        if (!soundList.length) {
+          var empty = document.createElement('option');
+          empty.value = '';
+          empty.textContent = data.supported === false ? '当前系统没有 Windows 音效' : '未找到系统音效';
+          select.appendChild(empty);
+        }
+        if (data.supported === false) {
+          setSoundHint('当前系统不是 Windows，提示音不可用。', true);
+        }
+      } catch (e) {
+        setSoundHint('音效列表读取失败，请确认服务是否还在运行。', true);
+      }
+    }
+
+    /* 开关与来源联动：不发声时把下拉和试听置灰，避免误以为改了就生效 */
+    function syncSoundControls() {
+      var enabled = document.getElementById('soundEnabled').checked;
+      var mode = document.getElementById('soundMode').value;
+      document.getElementById('soundMode').disabled = !enabled;
+      document.getElementById('soundFile').disabled = !(enabled && mode === 'builtin');
+      document.getElementById('soundPreviewBtn').disabled = !enabled || mode === 'off';
+    }
+
+    /* 试听走服务端播放链路，和真实提醒完全一致（不是浏览器 audio 标签） */
+    async function previewSound() {
+      var mode = document.getElementById('soundMode').value;
+      // 系统通知音模式下没有下拉可选项，直接试听 Windows 默认通知音
+      var id = mode === 'system' ? 'system' : document.getElementById('soundFile').value;
+      if (!id) { setSoundHint('没有可试听的音效，请先选择一项。', true); return; }
+      var btn = document.getElementById('soundPreviewBtn');
+      btn.disabled = true;
+      try {
+        var res = await fetch('/api/sounds/preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: id })
+        });
+        var data = await res.json();
+        if (data.code !== 0) setSoundHint('试听失败：' + (data.msg || '未知原因'), true);
+        else setSoundHint('已播放试听音效（与真实提醒同一条播放链路）', false);
+      } catch (e) {
+        setSoundHint('试听失败：' + (e && e.message ? e.message : '网络异常'), true);
+      }
+      syncSoundControls();
+    }
+
     /* 读取配置并回填表单 */
     async function loadConfig() {
       try {
@@ -471,6 +600,11 @@
         document.getElementById('autoStart').checked = !!cfg.autoStart;
         document.getElementById('startMinimizedToTray').checked = !!cfg.startMinimizedToTray;
         document.getElementById('notificationDuration').value = cfg.notificationDuration;
+        document.getElementById('soundEnabled').checked = cfg.soundEnabled !== false;
+        document.getElementById('soundMode').value = cfg.soundMode || 'system';
+        await loadSounds();
+        if (cfg.soundFile) document.getElementById('soundFile').value = cfg.soundFile;
+        syncSoundControls();
         document.getElementById('maxCatchupHours').value = cfg.maxCatchupHours;
         document.getElementById('webPort').value = cfg.webPort;
         document.getElementById('historyLimit').value = cfg.historyLimit;
@@ -487,6 +621,11 @@
       document.getElementById('autoStart').checked = false;
       document.getElementById('startMinimizedToTray').checked = true;
       document.getElementById('notificationDuration').value = LIMITS.notificationDuration.def;
+      document.getElementById('soundEnabled').checked = true;
+      document.getElementById('soundMode').value = 'system';
+      document.getElementById('soundFile').value = 'windows-notify';
+      syncSoundControls();
+      setSoundHint('音效取自 %WINDIR%\Media，不额外打包音频；仅「指定 Windows 自带音效」时生效，文件缺失会自动回退系统通知音。', false);
       document.getElementById('maxCatchupHours').value = LIMITS.maxCatchupHours.def;
       document.getElementById('webPort').value = LIMITS.webPort.def;
       document.getElementById('historyLimit').value = LIMITS.historyLimit.def;
@@ -503,6 +642,9 @@
         autoStart: document.getElementById('autoStart').checked,
         startMinimizedToTray: document.getElementById('startMinimizedToTray').checked,
         notificationDuration: clampField('notificationDuration'),
+        soundEnabled: document.getElementById('soundEnabled').checked,
+        soundMode: document.getElementById('soundMode').value,
+        soundFile: document.getElementById('soundFile').value || 'windows-notify',
         maxCatchupHours: clampField('maxCatchupHours'),
         webPort: clampField('webPort'),
         historyLimit: clampField('historyLimit')
@@ -559,7 +701,7 @@
           }
         }
 
-        lines.push('其余配置已写入 data/config.json：静音、气泡时长与托盘开关即时生效，补提醒相关设置下次启动生效。');
+        lines.push('其余配置已写入 data/config.json：静音、气泡时长、提示音与托盘开关即时生效，补提醒相关设置下次启动生效。');
         showResult(lines.join('<br>'), okAll, true);
 
         var cfg = data.data || payload;
@@ -568,6 +710,10 @@
         document.getElementById('autoStart').checked = !!cfg.autoStart;
         document.getElementById('startMinimizedToTray').checked = !!cfg.startMinimizedToTray;
         document.getElementById('notificationDuration').value = cfg.notificationDuration;
+        document.getElementById('soundEnabled').checked = cfg.soundEnabled !== false;
+        document.getElementById('soundMode').value = cfg.soundMode || 'system';
+        if (cfg.soundFile) document.getElementById('soundFile').value = cfg.soundFile;
+        syncSoundControls();
         document.getElementById('maxCatchupHours').value = cfg.maxCatchupHours;
         document.getElementById('webPort').value = cfg.webPort;
         document.getElementById('historyLimit').value = cfg.historyLimit;

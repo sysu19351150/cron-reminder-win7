@@ -346,6 +346,11 @@
       background: #f4f5f7;
       border: 1px solid #e3e5e8;
     }
+    .badge-mute {
+      color: #ff9900;
+      background: #fff8e6;
+      border: 1px solid #ffe0a3;
+    }
 
     .item-row {
       display: flex;
@@ -591,6 +596,17 @@
               <input id="enabled" type="checkbox" checked>
               <label for="enabled">启用该提醒</label>
             </div>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>提示音</label>
+          <div class="field">
+            <div class="check-line">
+              <input id="reminderSound" type="checkbox" checked>
+              <label for="reminderSound">本条提醒播放提示音</label>
+            </div>
+            <div class="field-hint">取消勾选后这条只弹气泡、不出声；全局设置里的提示音开关关闭时一律不出声。</div>
           </div>
         </div>
 
@@ -1027,6 +1043,7 @@
             <div class="item-head">
               <span class="item-name">${esc(item.name)}</span>
               <span class="badge ${item.enabled ? 'badge-on' : 'badge-off'}">${item.enabled ? '已启用' : '已禁用'}</span>
+              ${item.soundEnabled === false ? '<span class="badge badge-mute">本条静音</span>' : ''}
             </div>
             <div class="item-row">
               <span class="k">规则</span>
@@ -1083,6 +1100,7 @@
       document.getElementById('content').value = target.content;
       document.getElementById('jumpUrl').value = target.jumpUrl || "";
       document.getElementById('enabled').checked = !!target.enabled;
+      document.getElementById('reminderSound').checked = target.soundEnabled !== false;
       document.getElementById('cancelEditBtn').style.display = 'inline-block';
 
       // 同步回填到图形化编辑器；高级写法只保留在文本框里，避免被错误归一化
@@ -1111,6 +1129,7 @@
       document.getElementById('content').value = '';
       document.getElementById('jumpUrl').value = '';
       document.getElementById('enabled').checked = true;
+      document.getElementById('reminderSound').checked = true;
       document.getElementById('cancelEditBtn').style.display = 'none';
       setEditorWarning(false);
 
@@ -1136,7 +1155,8 @@
         cronExpr: document.getElementById('cronExpr').value.trim(),
         content: document.getElementById('content').value.trim(),
         jumpUrl: document.getElementById('jumpUrl').value.trim(),
-        enabled: document.getElementById('enabled').checked
+        enabled: document.getElementById('enabled').checked,
+        soundEnabled: document.getElementById('reminderSound').checked
       };
 
       if (!data.name) { alert('请填写提醒名称'); return; }
