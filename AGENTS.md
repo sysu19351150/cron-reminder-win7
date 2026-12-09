@@ -81,7 +81,8 @@ node-cron 使用 6 段：`秒 分 时 日 月 周`（周：0 或 7 = 周日，1=
 - 历史记录（产品数据，进 UI）与运行日志（`data/logs`，排障用）分开存储，互不替代。
 
 ### 4. API 契约
-- `GET  /api/config` → 返回全局配置 + `runtime`（实际监听端口、是否打包 exe、注册表自启状态、`traySupported/trayActive/trayPid/trayError`、`dataDir/configPath/logDir`）
+- `GET  /api/config` → 返回全局配置 + `runtime`（实际监听端口、是否打包 exe、`traySupported/trayActive/trayPid/trayError`、`dataDir/configPath/logDir`）。**不再同步查注册表**：`runtime.autoStartEnabled` 只读内存缓存，未探测过时为 `null`
+- `GET  /api/runtime/autostart[?force=1]` → 异步探测开机自启注册表，返回 `{state:'enabled'|'disabled'|'error', value, checkedAt, reason}`；5 分钟内命中缓存，并发请求共用一次探测（single-flight），`force=1` 强制重查。设置页首屏只渲染、不等待它
 - `POST /api/config` → 合并写入并归一化（数值夹范围、字符串转布尔）；端口热切换、自启即时写注册表、托盘即时启停；端口切换失败自动回滚。响应里的 `applied` 含 `port / autoStart / tray` 三块，`applied.tray` 会带 `ok / changed / active / pid / restarted`
 - `GET  /api/reminders` → 返回提醒数组
 - `POST /api/reminders` → 有 `id` 时编辑、无 `id` 时新增；含 `enabled` 时按需 start/stop 调度
@@ -128,14 +129,24 @@ node-cron 使用 6 段：`秒 分 时 日 月 周`（周：0 或 7 = 周日，1=
 - 安全：`password/token/secret/cookie/authorization` 等字段自动打码；不要把提醒正文之外的隐私数据写进日志。
 - 稳定性：`uncaughtException` / `unhandledRejection` 已在入口兜底记录；打包后控制台不可用时日志组件自动降级为仅写文件，不影响通知与调度。
 
+### 10. 开机自启（注册表）的异步策略
+
+- 背景：`reg query` 在部分机器要 0.4–4 秒，原来的 `execSync` 会**冻结整个事件循环**（期间到点提醒、气泡通知、页面请求全部排队）。
+- 展示用读取一律走 `queryAutoStartValue()`（异步 `execFile`，超时 10 秒）+ `getAutoStartState()`（5 分钟内存缓存、并发 single-flight），由 `GET /api/runtime/autostart` 暴露；`GET /api/config` 的 `runtime.autoStartEnabled` 只读缓存，未知为 `null`。
+- 前端：设置页先渲染，自启项显示「检测中…」，结果回来再回填；探测失败显示「检测失败，点此重试」。保存开关后以 POST 响应为准，并用请求序号丢弃仍在途的旧探测结果。
+- 启动校正 `reconcileAutoStart()` 放在 `listen()` 成功之后（`setImmediate`）：先让页面可用，再异步探测；注册表已与配置一致就完全跳过写操作（幂等、失败只告警）。
+- 写路径（设置页保存开关）**保持同步**：开启要回读校验，关闭要先判断是否需要 `reg delete`，必须立刻拿到真实值；成功后用 `rememberAutoStartState()` 刷新缓存，避免刚存完又查一次注册表。
+
 ## 当前实现状态（对照路线图，版本命名与 `产品设计原型文档.md` 第八节一致）
 - ✅ v1.0 核心版：服务常驻、秒级调度、原生通知、JSON 原子化持久化、增删改查、通知点击跳转、pkg 打包（`node12-win-x64`）。
 - ✅ v1.5 增强版：系统托盘驻留 + 开机自启；并额外交付全局设置页（静音、气泡时长、补提醒开关与回溯时长、端口热切换、启动最小化托盘）。
 - ✅ v2.0 图形化版（部分）：6 维度标签页编辑器（`*` / 区间 / 步长 / 多选），并实时显示「接下来 5 次触发时间」（37 项断言，`npm run test:preview`）。
-- ✅ v2.5 补提醒（部分）：关机补提醒机制（`enableCatchupCheck` 开关 + `maxCatchupHours` 回溯窗口，启动时单条补发错过的点）。托盘与全局配置在源码/exe 各覆盖 79 项断言（`npm run test:config` / `npm run test:config:exe`）。
+- ✅ v2.5 补提醒（部分）：关机补提醒机制（`enableCatchupCheck` 开关 + `maxCatchupHours` 回溯窗口，启动时单条补发错过的点）。托盘与全局配置在源码/exe 各覆盖 82 项断言（`npm run test:config` / `npm run test:config:exe`）。
 - ✅ v2.5 历史记录（P0+P1）：`history.js` 触发快照存储 + 容量淘汰，独立 `/history` 页（筛选/统计/按天时间线/详情/分页/清空），主页面全局入口 + 每条提醒「历史」按钮，`historyLimit` 全局配置；`npm run test:history` 38 项断言。P2（导出 CSV、点击率趋势、稍后提醒联动）未做。
 - ✅ 日志体系：统一 `logger.js`（分级 / 按天与按大小滚动 / 保留期清理 / 字段脱敏 / 请求 ID / 进程级兜底），全量替换 `console.*`。
+- ✅ 自启状态异步化：`reg query` 改异步 `execFile` + 5 分钟缓存 + single-flight，独立接口 `GET /api/runtime/autostart`，设置页先渲染「检测中…」再回填（失败可重试）；启动校正移到 `listen()` 之后。保存开关的写路径仍同步（需立即回读校验）。
 - ⏳ 待办（详见 `产品设计原型文档.md` 第八节与第十节）：提示音、「稍后提醒」、历史记录 P2（导出 CSV / 点击率趋势）、托盘图标随静音变灰、周/月日历视图配置等。
 
-## 已知性能问题（未修复）
-- `GET /api/config` 里的 `reg query`（读注册表自启状态）在本机实测 0.4–4 秒，会让接口偶发变慢；后续可考虑缓存注册表状态（写/删自启项后主动失效）。
+## 已知性能问题与既有取舍
+- `reg query`（读注册表自启状态）在本机实测 0.4–4 秒（首次 4.3 秒）。**展示路径已异步化 + 缓存**（见「核心约定 10」），`GET /api/config` 与设置页首屏不再受影响；**写路径仍是同步调用**，保存自启开关时会有同等延迟（用户主动操作、需要立即回读校验，暂可接受）。
+- 顺带发现（未改）：`GET /api/config` 原先因同步 `reg query` 偶发 4 秒级响应，本次已修；但 Registry 之外的其他同步 IO（如 `saveConfig` 的同步写盘）仍为阻塞式，数据量小时无感，后续可考虑统一异步化。

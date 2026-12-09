@@ -953,6 +953,18 @@
       }
     }
 
+    /* 收起指定卡片（新增/修改保存成功后自动收起表单，直接看列表结果） */
+    function collapseCard(id) {
+      const card = document.getElementById(id);
+      if (!card || card.classList.contains('collapsed')) return;
+      card.classList.add('collapsed');
+      const btn = card.querySelector('.collapse-btn');
+      if (btn) {
+        btn.setAttribute('aria-expanded', 'false');
+        btn.firstChild.nodeValue = '展开';
+      }
+    }
+
     /* 列表中的「点击跳转」行：网址渲染成可点击链接，本地路径仅展示 */
     function buildJumpRow(raw) {
       const url = String(raw == null ? "" : raw).trim();
@@ -1143,14 +1155,19 @@
       // 如果是编辑模式，带上 id 字段
       if (currentEditId !== null) data.id = currentEditId;
 
-      await fetch('/api/reminders', {
+      const res = await fetch('/api/reminders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data)
       });
+      if (!res.ok) {
+        alert('保存失败，请稍后重试');
+        return;
+      }
 
       cancelEdit();
       loadList();
+      collapseCard('formCard'); // 保存成功（新增或修改）后自动收起表单
       alert('保存成功');
     }
 

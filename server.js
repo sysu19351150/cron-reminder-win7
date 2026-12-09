@@ -1,7 +1,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { exec, execSync, spawn } = require('child_process');
+const { exec, execFile, execSync, spawn } = require('child_process');
 const querystring = require('querystring');
 const _ = require('lodash');
 const cron = require('node-cron');
@@ -334,9 +334,79 @@ function readAutoStartValue() {
   }
 }
 
-// 查询注册表当前是否已写入自启项
+// 查询注册表当前是否已写入自启项（同步，仅用于写路径的事务判断）
 function isAutoStartEnabled() {
   return readAutoStartValue() !== '';
+}
+
+/* 自启状态异步探测与缓存
+   reg query 在部分机器实测 0.4-4 秒，execSync 会把整个事件循环卡住（期间到点提醒、页面请求都会排队）。
+   所以「展示用」的读取一律走异步子进程 + 内存缓存 + 单飞 + 超时；
+   只有用户主动保存开关时，写路径才做同步回读校验（需要立即拿到真实值做事务判断）。 */
+const AUTOSTART_CACHE_TTL = 5 * 60 * 1000;
+const AUTOSTART_QUERY_TIMEOUT = 10000;
+const autoStartState = { state: 'unknown', value: '', checkedAt: 0, reason: '' };
+let autoStartProbe = null;
+
+function cloneAutoStartState() {
+  return {
+    state: autoStartState.state,
+    value: autoStartState.value,
+    checkedAt: autoStartState.checkedAt,
+    reason: autoStartState.reason
+  };
+}
+
+// 异步读取注册表值：resolve({ ok, value, reason })
+function queryAutoStartValue() {
+  return new Promise(resolve => {
+    if (process.platform !== 'win32') return resolve({ ok: true, value: '' });
+    execFile('reg', ['query', AUTOSTART_KEY, '/v', AUTOSTART_VALUE_NAME], {
+      windowsHide: true,
+      timeout: AUTOSTART_QUERY_TIMEOUT
+    }, (err, stdout) => {
+      if (err && err.killed) return resolve({ ok: false, reason: '注册表查询超时' });
+      // reg query 在值不存在时同样返回非 0 且没有输出，按“未写入”处理
+      const line = String(stdout || '').split(/\r?\n/).find(l => l.indexOf(AUTOSTART_VALUE_NAME) !== -1);
+      if (!line) return resolve({ ok: true, value: '' });
+      const parts = line.split('REG_SZ');
+      resolve({ ok: true, value: parts.length > 1 ? parts[1].trim() : '' });
+    });
+  });
+}
+
+// 获取自启状态：命中缓存直接返回；force 强制重新探测；并发请求共用一次探测（single-flight）
+function getAutoStartState(options) {
+  const force = !!(options && options.force);
+  if (!force && autoStartState.state !== 'unknown' &&
+    Date.now() - autoStartState.checkedAt < AUTOSTART_CACHE_TTL) {
+    return Promise.resolve(cloneAutoStartState());
+  }
+  if (autoStartProbe) return autoStartProbe;
+  autoStartProbe = queryAutoStartValue().then(result => {
+    autoStartState.state = result.ok ? (result.value ? 'enabled' : 'disabled') : 'error';
+    autoStartState.value = result.value || '';
+    autoStartState.checkedAt = Date.now();
+    autoStartState.reason = result.reason || '';
+    return cloneAutoStartState();
+  }).catch(e => {
+    autoStartState.state = 'error';
+    autoStartState.checkedAt = Date.now();
+    autoStartState.reason = e.message;
+    return cloneAutoStartState();
+  }).then(finalState => {
+    autoStartProbe = null;
+    return finalState;
+  });
+  return autoStartProbe;
+}
+
+// 写路径成功后直接刷新缓存，避免刚保存完又去读一次注册表
+function rememberAutoStartState(enabled) {
+  autoStartState.state = enabled ? 'enabled' : 'disabled';
+  autoStartState.value = enabled ? buildAutostartCommand() : '';
+  autoStartState.checkedAt = Date.now();
+  autoStartState.reason = '';
 }
 
 /* reg.exe 的 /d 参数不接受内嵌引号，改为写临时 .reg 文件再 reg import，
@@ -395,6 +465,33 @@ function applyAutoStart(enabled) {
   } catch (e) {
     logConfig.warn('设置开机自启失败', { err: e });
     return { ok: false, reason: e.message };
+  }
+}
+
+// 启动时的自启校正：先异步探测，注册表已与配置一致就完全跳过（避免每次启动都付同步查询的代价）
+async function reconcileAutoStart(enabled) {
+  if (process.platform !== 'win32') return;
+  if (process.env.REMINDER_NO_AUTOSTART === '1') return;
+  try {
+    const current = await getAutoStartState({ force: true });
+    if (current.state === 'error') {
+      logConfig.warn('开机自启状态读取失败，跳过启动校正', { reason: current.reason });
+      return;
+    }
+    const expected = enabled ? buildAutostartCommand() : '';
+    if (current.value === expected) {
+      logConfig.info('开机自启状态已一致', { enabled: !!enabled });
+      return;
+    }
+    const result = applyAutoStart(enabled);
+    if (result.ok && !result.skipped) {
+      rememberAutoStartState(!!enabled);
+      logConfig.info('开机自启状态已同步', { enabled: !!enabled });
+    } else if (!result.ok) {
+      logConfig.warn('启动时校正开机自启失败', { reason: result.reason });
+    }
+  } catch (e) {
+    logConfig.warn('启动时校正开机自启异常', { err: e });
   }
 }
 
@@ -824,7 +921,9 @@ function handleRequest(req, res) {
         activePort,
         packaged: !!process.pkg,
         platform: process.platform,
-        autoStartEnabled: isAutoStartEnabled(),
+        // 只读内存缓存（未探测过为 null）；真正的注册表探测走 GET /api/runtime/autostart，
+        // 避免每次打开设置页都被 reg query 卡住
+        autoStartEnabled: autoStartState.state === 'unknown' ? null : autoStartState.state === 'enabled',
         traySupported: isTraySupported(),
         trayActive: isTrayActive(),
         trayPid: trayProcess ? trayProcess.pid : 0,
@@ -835,6 +934,21 @@ function handleRequest(req, res) {
         mode: process.pkg ? 'exe' : 'dev'
       }
     });
+  }
+
+  // API接口：开机自启状态（异步探测注册表，供设置页首屏渲染后回填）
+  if (pathname === '/api/runtime/autostart' && req.method === 'GET') {
+    const q = querystring.parse(req.url.split('?')[1] || '');
+    const force = q.force === '1' || q.force === 'true';
+    getAutoStartState({ force: force }).then(state => {
+      if (res.finished) return;
+      sendJson(res, { code: 0, data: state });
+    }).catch(e => {
+      logConfig.warn('读取开机自启状态失败', { err: e });
+      if (res.finished) return;
+      sendJson(res, { code: 0, data: { state: 'error', value: '', checkedAt: Date.now(), reason: e.message } });
+    });
+    return;
   }
 
   // API接口：保存全局配置
@@ -871,6 +985,8 @@ function handleRequest(req, res) {
           finalConfig.autoStart = oldConfig.autoStart;
           saveConfig(finalConfig);
         }
+        // 保存结果直接进缓存，设置页不必再为这次变更查一次注册表
+        if (autoStartResult.changed) rememberAutoStartState(!!finalConfig.autoStart);
       }
 
       // 托盘开关：与端口可能同时变化，等端口确定后再统一应用，
@@ -1098,12 +1214,6 @@ async function main() {
     logDir: LOG_DIR
   });
 
-  // 开机自启配置在启动时同步一次，避免注册表与配置不一致
-  const autoStartResult = applyAutoStart(config.autoStart);
-  if (autoStartResult.ok && !autoStartResult.skipped) {
-    logConfig.info('开机自启状态已同步', { enabled: !!config.autoStart });
-  }
-
   loadAllTasks();
 
   // 端口来源：测试用环境变量 > 配置文件 > 默认端口
@@ -1128,6 +1238,12 @@ async function main() {
     port: activePort,
     configPage: 'http://localhost:' + activePort,
     settingsPage: 'http://localhost:' + activePort + '/config'
+  });
+
+  // 开机自启校正放到监听之后：注册表查询在慢机器上要 0.4-4 秒，
+  // 先让配置页可用，再在后台核对注册表（幂等操作，晚几秒无害）
+  setImmediate(() => {
+    reconcileAutoStart(config.autoStart);
   });
 
   // 按配置驻留托盘：打包 exe 时助手会隐藏控制台窗口，双击图标可回到配置页

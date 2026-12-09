@@ -508,15 +508,34 @@ async function main() {
     const onRes = await request(port5, 'POST', '/api/config', { autoStart: true });
     check(onRes.json.applied.autoStart.ok === true, 'autoStart=true 写入成功', JSON.stringify(onRes.json.applied.autoStart));
     check(regQuery().indexOf(AUTOSTART_VALUE) !== -1, '注册表已出现自启项');
+
+    // 自启状态改由独立接口异步探测：保存成功后缓存应立即可用，无需再查注册表
+    const stOn = await request(port5, 'GET', '/api/runtime/autostart');
+    check(!!stOn.json && !!stOn.json.data && stOn.json.data.state === 'enabled',
+      '自启状态接口立即返回已开启', JSON.stringify(stOn.json));
+
+    // 设置页首屏不再同步查注册表：GET /api/config 必须快速返回
+    const cfgStartedAt = Date.now();
     const rt1 = await request(port5, 'GET', '/api/config');
-    check(rt1.json.runtime.autoStartEnabled === true, '运行时状态显示自启已开启');
+    const cfgMs = Date.now() - cfgStartedAt;
+    check(cfgMs < 2000, 'GET /api/config 不同步查询注册表（耗时 ' + cfgMs + 'ms）');
+    check(rt1.json.runtime.autoStartEnabled === true || rt1.json.runtime.autoStartEnabled === null,
+      'runtime.autoStartEnabled 只读缓存（布尔或 null）', String(rt1.json.runtime.autoStartEnabled));
 
     const offRes = await request(port5, 'POST', '/api/config', { autoStart: false });
     check(offRes.json.applied.autoStart.ok === true, 'autoStart=false 移除成功', JSON.stringify(offRes.json.applied.autoStart));
     check(regQuery().indexOf(AUTOSTART_VALUE) === -1, '注册表自启项已移除');
-    const rt2 = await request(port5, 'GET', '/api/config');
-    check(rt2.json.runtime.autoStartEnabled === false, '运行时状态显示自启已关闭');
+    const stOff = await request(port5, 'GET', '/api/runtime/autostart?force=1');
+    check(!!stOff.json && !!stOff.json.data && stOff.json.data.state === 'disabled',
+      '自启状态接口返回已关闭', JSON.stringify(stOff.json));
     check(readConfigFile(dirC).autoStart === false, 'config.json 记录 autoStart=false');
+
+    // 启动校正必须发生在监听之后，否则慢机器上页面会被注册表查询挡在门外
+    await sleep(600);
+    const idxReady = s5.logs.findIndex(l => l.indexOf('提醒服务已启动') !== -1);
+    const idxAuto = s5.logs.findIndex(l => l.indexOf('开机自启状态') !== -1);
+    check(idxReady !== -1 && (idxAuto === -1 || idxAuto > idxReady),
+      '注册表校正发生在监听之后（启动不阻塞页面）', 'ready=' + idxReady + ' auto=' + idxAuto);
 
     /* ============ 6. 托盘驻留（startMinimizedToTray） ============ */
     console.log('\n[6] 校验 startMinimizedToTray（托盘助手启停与生命周期）');

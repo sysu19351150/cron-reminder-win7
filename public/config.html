@@ -187,6 +187,7 @@
     }
 
     .stat-grid .mono { font-family: Consolas, "Courier New", monospace; }
+    .stat-grid a { color: #2d8cf0; }
 
     /* ---------- 按钮 ---------- */
     .btn {
@@ -410,8 +411,18 @@
       document.getElementById('statPort').textContent = rt && rt.activePort ? rt.activePort : '-';
       document.getElementById('statMode').textContent =
         rt ? (rt.mode === 'exe' ? '打包 exe' : '源码 node 模式') : '-';
-      document.getElementById('statAutoStart').textContent =
-        rt ? (rt.autoStartEnabled ? '已写入' : '未写入') : '-';
+      var autoStartEl = document.getElementById('statAutoStart');
+      if (!rt) {
+        autoStartEl.textContent = '-';
+      } else if (rt.autoStartEnabled === true) {
+        autoStartEl.textContent = '已写入';
+      } else if (rt.autoStartEnabled === false) {
+        autoStartEl.textContent = '未写入';
+      } else {
+        // 自启状态由后台异步探测注册表：先占位，结果回来再回填，不阻塞页面渲染
+        autoStartEl.textContent = '检测中…';
+        loadAutoStartState(false);
+      }
       document.getElementById('statTray').textContent = rt
         ? (rt.traySupported === false ? '当前系统不支持' : (rt.trayActive ? '运行中' : '未启动'))
         : '-';
@@ -421,6 +432,31 @@
           '当前系统非 Windows，开机自启不可用，保存该开关不会有实际效果。';
         document.getElementById('trayHint').innerHTML =
           '当前系统非 Windows，系统托盘不可用；该开关会被保存，但只对 Windows 生效。';
+      }
+    }
+
+    /* 自启状态异步回填：探测在途时不阻塞页面，失败可点重试；序号用于丢弃过期结果 */
+    var autoStartSeq = 0;
+
+    async function loadAutoStartState(force) {
+      var seq = ++autoStartSeq;
+      var el = document.getElementById('statAutoStart');
+      el.textContent = '检测中…';
+      try {
+        var res = await fetch('/api/runtime/autostart' + (force ? '?force=1' : ''));
+        var payload = await res.json();
+        if (seq !== autoStartSeq) return; // 已有更新的探测或保存结果，丢弃本次
+        var state = payload && payload.data ? payload.data.state : 'error';
+        if (state === 'enabled') {
+          el.textContent = '已写入';
+        } else if (state === 'disabled') {
+          el.textContent = '未写入';
+        } else {
+          el.innerHTML = '<a href="javascript:void 0" onclick="loadAutoStartState(true)">检测失败，点此重试</a>';
+        }
+      } catch (e) {
+        if (seq !== autoStartSeq) return;
+        el.innerHTML = '<a href="javascript:void 0" onclick="loadAutoStartState(true)">检测失败，点此重试</a>';
       }
     }
 
@@ -535,6 +571,12 @@
         document.getElementById('maxCatchupHours').value = cfg.maxCatchupHours;
         document.getElementById('webPort').value = cfg.webPort;
         document.getElementById('historyLimit').value = cfg.historyLimit;
+
+        // 保存结果优先于仍在途的探测结果，直接显示，避免旧值把新状态覆盖回去
+        if (applied.autoStart && applied.autoStart.changed && applied.autoStart.ok) {
+          autoStartSeq += 1;
+          document.getElementById('statAutoStart').textContent = payload.autoStart ? '已写入' : '未写入';
+        }
 
         // 刷新“当前运行状态”里的托盘/自启实时值（端口刚切换时旧地址会失效，忽略即可）
         fetch('/api/config').then(function (r) { return r.json(); }).then(function (p) {
