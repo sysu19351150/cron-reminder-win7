@@ -192,8 +192,34 @@
       border-radius: 10px;
       vertical-align: middle;
     }
-    .scope-now { color: #19be6b; background: #e8faf0; border: 1px solid #b7f0cd; }
+    .scope-save { color: #2d8cf0; background: #eaf4ff; border: 1px solid #bcdcff; }
     .scope-next { color: #ff9900; background: #fff8e6; border: 1px solid #ffe0a3; }
+
+    /* ---------- 未保存提示 ---------- */
+    .dirty-tag {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 0 6px;
+      font-size: 11px;
+      line-height: 16px;
+      color: #b26a00;
+      background: #fff4e5;
+      border: 1px solid #ffd591;
+      border-radius: 3px;
+      vertical-align: middle;
+    }
+    .dirty-bar {
+      display: none;
+      margin-bottom: 14px;
+      padding: 8px 12px;
+      font-size: 13px;
+      color: #b26a00;
+      background: #fff8e6;
+      border: 1px solid #ffe0a3;
+      border-radius: 4px;
+    }
+    .dirty-bar.show { display: block; }
+    #saveBtn.is-dirty { box-shadow: 0 0 0 3px rgba(45, 140, 240, .18); }
 
     /* ---------- 运行状态 ---------- */
     .stat-grid {
@@ -257,6 +283,10 @@
     .result.err { color: #c9370b; background: #fff4f0; border: 1px solid #f5c6b8; }
     .result a { color: #2d8cf0; }
 
+    .notice { padding: 10px 14px; border-radius: 8px; font-size: 13px; line-height: 1.8; margin-bottom: 14px; }
+    .notice-warn { color: #8a5a00; background: #fff8e6; border: 1px solid #f2d59b; }
+    .notice .mono { word-break: break-all; }
+
     @media (max-width: 640px) {
       body { padding: 18px 12px 40px; }
       .card { padding: 16px; }
@@ -292,9 +322,13 @@
         <div><span class="k">运行模式</span><span id="statMode">-</span></div>
         <div><span class="k">自启注册项</span><span id="statAutoStart">-</span></div>
         <div><span class="k">托盘图标</span><span id="statTray">-</span></div>
+        <div><span class="k">提醒状态</span><span id="statPause">-</span></div>
         <div><span class="k">配置文件</span><span class="mono" id="statPath">-</span></div>
       </div>
     </div>
+
+    <!-- 数据恢复提示：本次启动检测到数据文件损坏时出现 -->
+    <div class="notice notice-warn" id="dataRecoveryTip" style="display:none;"></div>
 
     <!-- 表单 -->
     <div class="card">
@@ -303,34 +337,41 @@
 
       <form id="configForm" onsubmit="return false;">
 
+        <div class="dirty-bar" id="dirtyBar">有 <b id="dirtyCount">0</b> 项修改还没生效，点下方「保存配置」后才会生效</div>
+
         <div class="form-group">
-          <label>静音模式</label>
+          <label>静音模式<span class="dirty-tag" id="dirtyTagMuted" style="display:none;" title="改动了但还没保存，点下方「保存配置」才会生效">待保存</span></label>
           <div class="field">
             <div class="switch-line">
               <input id="muted" type="checkbox">
               <label for="muted">开启后到点只写日志，不弹气泡</label>
             </div>
-            <div class="field-hint">立即生效：下一次触发就会按新开关处理。<span class="scope scope-now">即时</span></div>
+            <div class="field-hint">保存后下一次触发就按新的开关处理。<span class="scope scope-save">保存后生效</span></div>
+            <div class="field-hint">与托盘联动：托盘菜单里的「静音」会实时同步到这一项，这里保存后托盘图标同样变灰。</div>
+            <div class="field-hint" id="pauseState" style="display:none;">
+              <span id="pauseStateText"></span>
+              <button type="button" class="btn btn-default btn-inline" id="resumeBtn" onclick="resumeReminders()">立即恢复</button>
+            </div>
           </div>
         </div>
 
         <div class="form-group">
-          <label for="notificationDuration">气泡停留时长</label>
+          <label for="notificationDuration">气泡停留时长<span class="dirty-tag" id="dirtyTagDuration" style="display:none;" title="改动了但还没保存，点下方「保存配置」才会生效">待保存</span></label>
           <div class="field">
             <input id="notificationDuration" type="number" min="1" max="60" step="1">
             <span class="unit">秒（1-60）</span>
-            <div class="field-hint">下一次弹通知时生效；Win7 气泡和打包 exe 的通知器按此计时。<span class="scope scope-now">即时</span></div>
+            <div class="field-hint">保存后下一次弹通知时按新时长计时；Win7 气泡与打包 exe 的通知器都按它走。<span class="scope scope-save">保存后生效</span></div>
           </div>
         </div>
 
         <div class="form-group">
-          <label>提示音</label>
+          <label>提示音<span class="dirty-tag" id="dirtyTagSound" style="display:none;" title="改动了但还没保存，点下方「保存配置」才会生效">待保存</span></label>
           <div class="field">
             <div class="switch-line">
               <input id="soundEnabled" type="checkbox">
               <label for="soundEnabled">到点弹气泡时播放提示音</label>
             </div>
-            <div class="field-hint">关闭后所有提醒只弹气泡、不出声；全局静音开关优先级更高，静音时既不发通知也不播放。<span class="scope scope-now">即时</span></div>
+            <div class="field-hint">关闭后所有提醒只弹气泡、不出声；全局静音开关优先级更高，静音时既不发通知也不播放。<span class="scope scope-save">保存后生效</span></div>
           </div>
         </div>
 
@@ -380,7 +421,7 @@
           <div class="field">
             <input id="historyLimit" type="number" min="100" max="10000" step="1">
             <span class="unit">条（100-10000）</span>
-            <div class="field-hint">触发历史最多保留的条数，写入新记录时超出上限自动淘汰最旧记录；清空历史请到「历史记录」页操作。<span class="scope scope-now">即时</span></div>
+            <div class="field-hint">触发历史最多保留的条数，写入新记录时超出上限自动淘汰最旧记录；清空历史请到「历史记录」页操作。<span class="scope scope-save">保存后生效</span></div>
           </div>
         </div>
 
@@ -388,7 +429,7 @@
           <label for="webPort">服务端口</label>
           <div class="field">
             <input id="webPort" type="number" min="1024" max="65535" step="1">
-            <div class="field-hint">改完立即在新端口重新监听，旧端口关闭；端口被占用时会自动回滚。<span class="scope scope-now">即时</span></div>
+            <div class="field-hint">保存后在新端口重新监听、旧端口关闭；端口被占用会自动回滚。<span class="scope scope-save">保存后生效</span></div>
           </div>
         </div>
 
@@ -399,7 +440,7 @@
               <input id="autoStart" type="checkbox">
               <label for="autoStart">随 Windows 启动自动运行</label>
             </div>
-            <div class="field-hint" id="autoStartHint">立即写入 / 移除注册表 Run 项（当前账户，无需管理员权限）。<span class="scope scope-now">即时</span></div>
+            <div class="field-hint" id="autoStartHint">保存时写入 / 移除注册表 Run 项（当前账户，无需管理员权限）。<span class="scope scope-save">保存后生效</span></div>
           </div>
         </div>
 
@@ -412,7 +453,7 @@
             </div>
             <div class="field-hint" id="trayHint">
               打包 exe 启动后隐藏控制台窗口，只在通知区保留托盘图标；双击图标打开提醒配置，右键可打开设置或退出。
-              源码 node 模式不隐藏控制台。保存后立即生效，关闭开关会把隐藏的控制台恢复显示。<span class="scope scope-now">即时</span>
+              源码 node 模式不隐藏控制台。保存后立即隐藏或恢复，无需重启。<span class="scope scope-save">保存后生效</span>
             </div>
           </div>
         </div>
@@ -491,6 +532,7 @@
         document.getElementById('trayHint').innerHTML =
           '当前系统非 Windows，系统托盘不可用；该开关会被保存，但只对 Windows 生效。';
       }
+      renderDataRecovery(rt);
     }
 
     /* 自启状态异步回填：探测在途时不阻塞页面，失败可点重试；序号用于丢弃过期结果 */
@@ -590,6 +632,184 @@
     }
 
     /* 读取配置并回填表单 */
+    /* ---------- 暂停状态与数据恢复提示 ---------- */
+
+    /* 暂停由托盘「暂停 1 小时」或本页「立即恢复」按钮写入，服务端按时间戳自动失效 */
+    function renderPauseState(cfg) {
+      var conf = cfg || {};
+      var until = Number(conf.pausedUntil) || 0;
+      var paused = until > Date.now();
+      var box = document.getElementById('pauseState');
+      var text = document.getElementById('pauseStateText');
+      var stat = document.getElementById('statPause');
+
+      if (stat) {
+        if (conf.muted) stat.textContent = '已静音';
+        else if (paused) stat.textContent = '已暂停';
+        else stat.textContent = '正常';
+      }
+
+      if (!box) return;
+      if (paused) {
+        var d = new Date(until);
+        var pad = function (n) { return n < 10 ? '0' + n : String(n); };
+        var left = Math.ceil((until - Date.now()) / 60000);
+        text.textContent = '当前处于暂停状态，至 ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) +
+          ' 自动恢复（剩余约 ' + left + ' 分钟）；期间不弹气泡，但照常写入历史。';
+        box.style.display = '';
+      } else {
+        box.style.display = 'none';
+      }
+    }
+
+    async function resumeReminders() {
+      try {
+        var res = await fetch('/api/tray/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'resume' })
+        });
+        var data = await res.json();
+        if (data.code !== 0) { showResult(data.msg || '恢复失败', false); return; }
+        trayVersion = typeof data.data.v === 'number' ? data.data.v : trayVersion;
+        applyTrayState(data.data);
+        showResult('已恢复提醒，下一条到点会正常弹出。', true);
+      } catch (e) {
+        showResult('恢复失败：' + (e && e.message ? e.message : '网络异常'), false);
+      }
+    }
+
+    /* ---------- 未保存提示：当前表单值 vs 最近一次保存值 ---------- */
+    /* 页面维持「保存才生效」：改了先标出来，改回原值标记自动消失 */
+    var FORM_FIELDS = [
+      { key: 'muted', id: 'muted', type: 'bool' },
+      { key: 'enableCatchupCheck', id: 'enableCatchupCheck', type: 'bool' },
+      { key: 'autoStart', id: 'autoStart', type: 'bool' },
+      { key: 'startMinimizedToTray', id: 'startMinimizedToTray', type: 'bool' },
+      { key: 'notificationDuration', id: 'notificationDuration', type: 'number' },
+      { key: 'soundEnabled', id: 'soundEnabled', type: 'bool' },
+      { key: 'soundMode', id: 'soundMode', type: 'text' },
+      { key: 'soundFile', id: 'soundFile', type: 'text' },
+      { key: 'maxCatchupHours', id: 'maxCatchupHours', type: 'number' },
+      { key: 'webPort', id: 'webPort', type: 'number' },
+      { key: 'historyLimit', id: 'historyLimit', type: 'number' }
+    ];
+    // 只有随手会改的几项给字段级徽标，别的一次性配置只进顶部计数
+    var DIRTY_BADGES = {
+      muted: 'dirtyTagMuted',
+      notificationDuration: 'dirtyTagDuration',
+      soundEnabled: 'dirtyTagSound'
+    };
+    var savedBaseline = null;
+
+    function readFormField(field) {
+      var el = document.getElementById(field.id);
+      if (!el) return null;
+      if (field.type === 'bool') return !!el.checked;
+      if (field.type === 'number') {
+        var n = Number(el.value);
+        return isNaN(n) ? null : n;
+      }
+      return String(el.value);
+    }
+
+    function captureBaseline(cfg) {
+      var conf = cfg || {};
+      savedBaseline = {};
+      FORM_FIELDS.forEach(function (field) {
+        savedBaseline[field.key] = Object.prototype.hasOwnProperty.call(conf, field.key)
+          ? conf[field.key] : readFormField(field);
+      });
+      renderDirtyState();
+    }
+
+    function dirtyKeys() {
+      if (!savedBaseline) return [];
+      var keys = [];
+      FORM_FIELDS.forEach(function (field) {
+        var cur = readFormField(field);
+        if (cur === null) return;               // 非数字输入，等失焦收敛后再算（清空按 0 计，仍算改动）
+        var base = savedBaseline[field.key];
+        if (field.type === 'bool' ? (!!cur !== !!base) : (field.type === 'number' ? Number(cur) !== Number(base) : String(cur) !== String(base))) {
+          keys.push(field.key);
+        }
+      });
+      return keys;
+    }
+
+    function isFieldDirty(key) {
+      return dirtyKeys().indexOf(key) !== -1;
+    }
+
+    /* 只改文本与 class，不做动画：每秒改一个字段也不会闪 */
+    function renderDirtyState() {
+      var dirty = dirtyKeys();
+      var bar = document.getElementById('dirtyBar');
+      var count = document.getElementById('dirtyCount');
+      var btn = document.getElementById('saveBtn');
+      if (count) count.textContent = dirty.length;
+      if (bar) bar.className = dirty.length ? 'dirty-bar show' : 'dirty-bar';
+      if (btn) btn.className = dirty.length ? 'btn btn-primary is-dirty' : 'btn btn-primary';
+      Object.keys(DIRTY_BADGES).forEach(function (key) {
+        var tag = document.getElementById(DIRTY_BADGES[key]);
+        if (tag) tag.style.display = dirty.indexOf(key) !== -1 ? 'inline-block' : 'none';
+      });
+      return dirty;
+    }
+
+    /* ---------- 与托盘联动：状态以服务端为准 ---------- */
+    /* 托盘菜单改了静音/暂停，这里跟着变；带版本号查询时服务端只回几十字节，也不读磁盘 */
+    var trayVersion = null;
+
+    function applyTrayState(st) {
+      var muted = typeof st.muted === 'boolean' ? st.muted : document.getElementById('muted').checked;
+      if (typeof st.muted === 'boolean') {
+        if (isFieldDirty('muted')) {
+          // 用户有未保存的改动：勾选保持不动，徽标与顶部条继续提示
+        } else {
+          document.getElementById('muted').checked = st.muted;
+          if (savedBaseline) savedBaseline.muted = st.muted;
+          renderDirtyState();
+        }
+      }
+      renderPauseState({ muted: muted, pausedUntil: st.pausedUntil || 0 });
+    }
+
+    async function pullTrayState(force) {
+      try {
+        var url = '/api/tray/state' + (force || trayVersion === null ? '' : '?v=' + trayVersion);
+        var res = await fetch(url);
+        var payload = await res.json();
+        var st = (payload && payload.data) || {};
+        if (typeof st.v !== 'number') return;
+        var changed = st.changed !== false;
+        trayVersion = st.v;
+        if (changed) applyTrayState(st);
+      } catch (e) {
+        // 服务重启的瞬间会失败，下一轮再试即可
+      }
+    }
+
+    /* 本次启动的数据损坏/恢复记录：只在真出过事时出现，平时不显示 */
+    function renderDataRecovery(rt) {
+      var box = document.getElementById('dataRecoveryTip');
+      if (!box) return;
+      var list = (rt && rt.dataRecovery) || [];
+      if (!list.length) { box.style.display = 'none'; return; }
+      var rows = list.map(function (item) {
+        var name = esc(item.file || '数据文件');
+        var tail = item.restoredFrom === 'backup' ? '已从备份恢复' : '已回退为默认值';
+        var kept = '';
+        if (item.corruptPath) {
+          kept = '，原文件已保留为 <span class="mono">' + esc(String(item.corruptPath).split(/[\\/]/).pop()) + '</span>';
+        }
+        return name + ' ' + tail + kept;
+      });
+      box.innerHTML = '<b>本次启动检测到数据文件损坏</b><br>' + rows.join('<br>') +
+        '<br>提醒规则与设置已尽量恢复；如需找回旧内容，可在 data 目录查看保留的 corrupt 文件。';
+      box.style.display = '';
+    }
+
     async function loadConfig() {
       try {
         var res = await fetch('/api/config');
@@ -609,6 +829,9 @@
         document.getElementById('webPort').value = cfg.webPort;
         document.getElementById('historyLimit').value = cfg.historyLimit;
         renderRuntime(payload.runtime);
+        renderPauseState(cfg);
+        captureBaseline(cfg);
+        await pullTrayState(true);
       } catch (e) {
         showResult('配置读取失败，请确认服务是否还在运行。', false);
       }
@@ -629,6 +852,7 @@
       document.getElementById('maxCatchupHours').value = LIMITS.maxCatchupHours.def;
       document.getElementById('webPort').value = LIMITS.webPort.def;
       document.getElementById('historyLimit').value = LIMITS.historyLimit.def;
+      renderDirtyState();
       showResult('已恢复默认值，点“保存配置”后生效。', true);
     }
 
@@ -701,10 +925,11 @@
           }
         }
 
-        lines.push('其余配置已写入 data/config.json：静音、气泡时长、提示音与托盘开关即时生效，补提醒相关设置下次启动生效。');
+        lines.push('其余配置已写入 data/config.json：静音、气泡时长、提示音与托盘开关已按新值生效，补提醒相关设置下次启动生效。');
         showResult(lines.join('<br>'), okAll, true);
 
         var cfg = data.data || payload;
+        renderPauseState(cfg);
         document.getElementById('muted').checked = !!cfg.muted;
         document.getElementById('enableCatchupCheck').checked = !!cfg.enableCatchupCheck;
         document.getElementById('autoStart').checked = !!cfg.autoStart;
@@ -717,6 +942,9 @@
         document.getElementById('maxCatchupHours').value = cfg.maxCatchupHours;
         document.getElementById('webPort').value = cfg.webPort;
         document.getElementById('historyLimit').value = cfg.historyLimit;
+        // 以保存结果为基线：徽标与顶部条在这里清空
+        captureBaseline(cfg);
+        pullTrayState(true);
 
         // 保存结果优先于仍在途的探测结果，直接显示，避免旧值把新状态覆盖回去
         if (applied.autoStart && applied.autoStart.changed && applied.autoStart.ok) {
@@ -729,14 +957,38 @@
           renderRuntime(p.runtime);
         }).catch(function () { });
       } catch (e) {
-        showResult('保存失败：' + (e && e.message ? e.message : '网络异常'), false);
+        showResult('保存失败：' + (e && e.message ? e.message : '网络异常') + '（修改仍未生效，可修正后重试）', false);
       }
       btn.disabled = false;
     }
 
-    // 数字框失焦时即时收敛
+    // 数字框失焦时收敛取值
     ['notificationDuration', 'maxCatchupHours', 'webPort', 'historyLimit'].forEach(function (id) {
-      document.getElementById(id).addEventListener('blur', function () { clampField(id); });
+      document.getElementById(id).addEventListener('blur', function () { clampField(id); renderDirtyState(); });
+    });
+
+    // 任何字段一变就重算「未保存」状态；只改文本与 class，不弹浮层
+    FORM_FIELDS.forEach(function (field) {
+      var el = document.getElementById(field.id);
+      if (!el) return;
+      el.addEventListener('change', renderDirtyState);
+      el.addEventListener('input', renderDirtyState);
+    });
+
+    // 有未保存改动时离开页面先拦一下
+    window.addEventListener('beforeunload', function (e) {
+      if (dirtyKeys().length === 0) return;
+      e.preventDefault();
+      e.returnValue = '有未保存的设置，离开后会丢失';
+      return e.returnValue;
+    });
+
+    // 页面可见时才比对版本号：托盘或别的窗口改了状态，这里最多 2 秒内跟上
+    setInterval(function () {
+      if (!document.hidden) pullTrayState();
+    }, 2000);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) pullTrayState();
     });
 
     loadConfig();

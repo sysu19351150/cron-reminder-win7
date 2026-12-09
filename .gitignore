@@ -12,6 +12,7 @@ pnpm-debug.log*
 
 # 用户私有提醒配置（不提交个人自定义规则）
 data/*.json
+data/*.bak
 !data/.gitkeep
 
 # Windows7 系统专属垃圾文件

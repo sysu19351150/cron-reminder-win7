@@ -15,7 +15,7 @@
  *         分页游标 before 直接使用 id，避免同秒多条记录翻页丢数据。
  */
 
-const fs = require('fs');
+const storage = require('./storage');
 
 const CONTENT_SUMMARY_LENGTH = 200;
 const VALID_TYPES = ['normal', 'catchup'];
@@ -39,16 +39,18 @@ function clampLimit(value) {
 }
 
 function readFromDisk() {
-  try {
-    const raw = JSON.parse(fs.readFileSync(state.filePath, 'utf-8'));
-    if (!Array.isArray(raw)) return [];
-    // 只保留结构完整的记录，脏数据直接丢弃（历史是展示数据，不值得为脏数据中断）
-    return raw.filter(item => item && typeof item === 'object' &&
-      typeof item.id === 'string' && typeof item.reminderId === 'string' &&
-      isFinite(item.firedAt));
-  } catch (e) {
-    return [];
-  }
+  // 损坏的 history.json 会被改名保留现场，并尽量从 .bak 恢复；
+  // 历史是展示数据，恢复不了就返回空列表，绝不中断通知与调度
+  const read = storage.readJsonFile(state.filePath, {
+    expected: 'array',
+    fallback: [],
+    logger: state.logger
+  });
+  const raw = Array.isArray(read.value) ? read.value : [];
+  // 只保留结构完整的记录，脏数据直接丢弃
+  return raw.filter(item => item && typeof item === 'object' &&
+    typeof item.id === 'string' && typeof item.reminderId === 'string' &&
+    isFinite(item.firedAt));
 }
 
 function records() {
@@ -58,9 +60,7 @@ function records() {
 
 function persist() {
   try {
-    const tempPath = state.filePath + '.tmp';
-    fs.writeFileSync(tempPath, JSON.stringify(state.cache));
-    fs.renameSync(tempPath, state.filePath);
+    storage.writeJsonFileAtomic(state.filePath, state.cache, { logger: state.logger });
     return true;
   } catch (e) {
     logWarn('历史记录写入失败', { path: state.filePath, err: e });

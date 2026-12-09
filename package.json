@@ -21,6 +21,7 @@
     "test:preview": "node test-cron-preview.js",
     "test:catchup": "node test-cron-catchup.js",
     "test:history": "node test-history.js",
+    "test:guard": "node test-data-guard.js",
     "test:sound": "node test-sound.js"
   },
   "pkg": {

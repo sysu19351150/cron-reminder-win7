@@ -26,12 +26,13 @@ npm run build      # pkg 打包为单文件 dist/reminder-server.exe（node12-wi
 | `server.js` | 后端：HTTP 服务 + node-cron 调度 + node-notifier 通知 + 提示音播放 + 本地 JSON 持久化 + 托盘助手管理 | 只认知 `cronExpr` 字符串并调度；数据/API 契约见下 |
 | `logger.js` | 统一日志组件：分级、按天/按大小滚动、保留期清理、字段脱敏、文本/JSON 双格式 | 零外部依赖、必须兼容 Node 12；新增日志只能通过它输出 |
 | `history.js` | 提醒历史记录存储：触发快照、容量淘汰、原子写入、查询/统计/清空 | 零外部依赖、兼容 Node 12；写盘失败只留日志，绝不阻塞通知与调度 |
+| `storage.js` | 本地 JSON 数据保护：原子写入 + `.bak` 备份、损坏文件改名保留现场、备份恢复、问题去重上报 | 零外部依赖、兼容 Node 12；`data/` 下 JSON 读写唯一入口，见「核心约定 12」 |
 | `sound.js` | 提示音模块：Windows 自带音效目录、发声决策、通知器静音映射、wav 播放器 | 零外部依赖、兼容 Node 12；只认 `%WINDIR%\Media` 音效，禁做上传/路径透传 |
 | `public/index.html` | 提醒配置主页面（原生 HTML/CSS/JS，单文件） | **必须保持单文件**，见「核心约定」 |
-| `public/config.html` | 全局设置页（静音/时长/提示音/补提醒/端口/自启/托盘/历史容量），与主页面在当前标签页内互跳 | 同样是单文件前端，路由见 `server.js` |
+| `public/config.html` | 全局设置页（静音/时长/提示音/补提醒/端口/自启/托盘/历史容量），静音与暂停状态跟托盘双向联动，改动后显示「待保存」徽标（文案一律「保存后生效」）；与主页面在当前标签页内互跳 | 同样是单文件前端，路由见 `server.js`；联动靠 `pullTrayState()` 每 2 秒比对版本号；未保存判定靠 `captureBaseline()` + `renderDirtyState()` |
 | `public/history.html` | 历史记录页（筛选/统计/按天时间线/详情展开/游标分页/清空） | 单文件前端；支持 `?reminderId=xxx` 只看单条提醒 |
 | `public/cron-editor.js/.css` | 6 维度图形化 Cron 编辑器（历史例外，不新拆文件） | 改表达式生成规则时要同步 `setValue` 回填与预览 |
-| `assets/tray.ps1` | 托盘助手：PowerShell 2.0 + WinForms NotifyIcon，负责隐藏控制台、托盘菜单、退出 | 必须保持 PS2 兼容；经 pkg assets 打进 exe，运行时释放到临时目录 |
+| `assets/tray.ps1` | 托盘助手：PowerShell 2.0 + WinForms NotifyIcon，负责隐藏控制台、托盘菜单、退出，按 `tray-state.json` 同步勾选态与置灰图标 | 必须 PS2 兼容（无 `ConvertFrom-Json`）；每秒只 stat 状态文件，不轮询 HTTP；经 pkg assets 打进 exe，运行时释放到临时目录 |
 | `assets/play-sound.ps1` | 提示音播放助手：PowerShell 2.0 + System.Media.SoundPlayer，播完即退出 | 必须 PS2 兼容、UTF-8 BOM；经同一个 `prepareScript()` 释放到临时目录 |
 | `产品设计原型文档.md` | 完整产品设计 + 分优先级路线图（P0~P3） | 权威规格来源 |
 | `package.json` | 依赖、scripts、pkg 打包配置（assets 含 public、assets 与 notifu.exe） | Win7 打包用 node12 目标 |
@@ -39,6 +40,7 @@ npm run build      # pkg 打包为单文件 dist/reminder-server.exe（node12-wi
 | `test-cron-preview.js` | 从 `index.html` 提取预览引擎并校验与 node-cron 一致 | 改预览算法/标记块时同步维护 |
 | `test-history.js` | 历史记录 38 项断言（记录口径/快照/容量/筛选分页/统计/清空） | 改 history.js / 历史 API 时同步维护 |
 | `test-sound.js` | 提示音 66 项断言（归一化/决策/双响映射/播放器节流与超时） | 改 sound.js / `/api/sounds` 时同步维护；不得真的出声 |
+| `test-data-guard.js` | 数据保护 34 项断言（读取分支/现场保留/备份恢复/原子写/历史降级） | 改 `storage.js` 的读写语义或文件名规则时同步维护 |
 | `data/*.json` | 运行时数据，已被 `.gitignore` 忽略 | 首次运行自动生成 |
 
 ## 核心约定（改动前必读）
@@ -71,6 +73,7 @@ node-cron 使用 6 段：`秒 分 时 日 月 周`（周：0 或 7 = 周日，1=
 ### 3.1 全局配置字段（`data/config.json`）
 `muted`、`notificationDuration`（1-60 秒）、`maxCatchupHours`（1-168）、`webPort`（1024-65535）、`autoStart`、`enableCatchupCheck`、`startMinimizedToTray`（默认 `true`）、`historyLimit`（100-10000，默认 1000）。
 提示音三项：`soundEnabled`（默认 `true`）、`soundMode`（`system` / `builtin` / `off`，默认 `system`）、`soundFile`（`builtin` 时选中 `sound.js` 目录里的音效 id，默认 `windows-notify`）。
+托盘暂停：`pausedUntil`（毫秒时间戳，默认 `0`）。大于当前时间即视为「已暂停」，到点自动失效（不依赖定时器）；`muted` 与它任一成立都不弹气泡，但照常写历史（`status=muted`）。
 新增字段必须同步：`DEFAULT_CONFIG` → `normalizeConfig` → `config.html` 表单/`LIMITS` → `test-config.js` 断言。
 
 ### 3.2 历史记录（`data/history.json`，数组，追加序即时间序）
@@ -97,7 +100,9 @@ node-cron 使用 6 段：`秒 分 时 日 月 周`（周：0 或 7 = 周日，1=
 - `GET  /api/history?limit&before&reminderId&type&status&from&to&keyword` → `{code:0, data:[记录], nextBefore}`；`before` 为上一页最后一条 id，`nextBefore` 为空表示没有更多；`from/to` 为 firedAt 毫秒区间
 - `GET  /api/history/stats?reminderId&type&from&to&keyword` → `{code:0, data:{total, shown, muted, failed, catchup, clicked}}`
 - `DELETE /api/history` → 清空全部历史（物理清空、不可恢复，前端二次确认），返回 `{cleared:N}`；历史写入只由调度器内部完成，不开放外部写入接口
-- 数据写入形如原子化：先写 `.tmp` 再 rename（已有实现）
+- `GET  /api/tray/state[?v=N][&quiet=1]` → 完整状态 `{v, changed:true, muted, paused, pausedUntil, port}`；`v` 与当前版本一致时只回 `{v, changed:false, port}`。主路径是状态文件推送，这里是兜底与人工排查入口；`paused` 由服务端算好（PS 2.0 不做毫秒换算）。**该接口无论带不带 `quiet=1` 都只记 debug，不进 info 访问日志**（设置页每 2 秒轮询）
+- `POST /api/tray/command` `{action:'toggle-mute'|'mute'|'unmute'|'pause'|'resume', minutes?}` → 写配置并归一化（`minutes` 夹 1-1440，默认 60），返回最新 tray state；非法 JSON / 未知 action 返回 400
+- 数据读写一律走 `storage.js`：写入先 `.tmp` 再 rename 并同步 `.bak`；读取遇损坏会改名保留现场并尝试从 `.bak` 恢复；`GET /api/config` 的 `runtime.dataRecovery` 暴露本次启动的损坏与恢复情况
 
 ### 5. 图形化配置与 `cronExpr` 必须可互相转换
 前端使用 `public/cron-editor.js` 的 6 维度（秒/分/时/日/月/周）标签页编辑器，**存储/调度仍以 `cronExpr` 字符串为准**。
@@ -121,7 +126,13 @@ node-cron 使用 6 段：`秒 分 时 日 月 周`（周：0 或 7 = 周日，1=
 - 隐藏控制台只在 `process.pkg`（打包 exe）且控制台里只有「服务进程 + 托盘助手」时执行；从 cmd/终端启动（共享控制台）会自动跳过，避免把用户终端藏掉。
 - 生命周期：配置开关即时启停；端口热切换会重启助手以更新菜单链接；助手每 1 秒检测主进程是否存活，主进程退出（含被强杀）后自行消失；正常停止通过独享的 `.stop` 标记文件，8 秒未退出才强杀（给恢复控制台留时间）。
 - 关闭托盘时 `.stop` 里写 `show`，助手退出前会把之前隐藏的控制台重新显示（否则设置页关掉托盘后控制台会一直藏着）；其他停止场景写 `stop`。
-- 托盘菜单：打开提醒配置（`/`）、全局设置（`/config`）、退出程序（结束服务进程）；双击图标打开提醒配置。
+- 托盘菜单：打开提醒配置（`/`）、全局设置（`/config`）、**暂停 1 小时 / 恢复提醒**（写 `pausedUntil`，到点自动失效，无需定时器）、**静音**（勾选项，对应 `muted`）、退出程序（结束服务进程）；双击图标打开提醒配置。
+- 状态同步（推送，不轮询）：主程序状态一变就由 `publishTrayState()` 原子写 `data/tray-state.json`（含单调递增的 `v`），助手每秒只 `stat` 一次文件头，时间戳或长度变了才读，勾选态、tooltip（`后台运行中` / `已静音` / `已暂停至 HH:mm`）与图标随之更新。静音或暂停时图标灰度化，恢复后切回原图标。
+- 状态文件不可读（服务未就绪 / 权限）时降级为 60 秒一次的 `GET /api/tray/state?quiet=1`；状态探测请求只记 debug 访问日志，避免日志被探测占满（服务端按路径硬判定，不依赖调用方传参）。
+- 暂停到期没有事件：`publishTrayState()` 会按 `pausedUntil` 定时补发一次（`reason=pause-expired`），否则图标会一直灰着。
+- 托盘启动时直接读状态文件，不需要服务端口已就绪；菜单命令的响应体自带最新状态，点完立即刷新。
+- 设置页反向联动：页面可见时每 2 秒 `GET /api/tray/state?v=<上次版本>`（版本没变只回 `{v, changed:false}`，不读配置、不碰磁盘），变了才回填静音勾选与「提醒状态」；用户改了勾选但没保存时（`isFieldDirty('muted')` 为真）不覆盖输入，徽标与顶部条继续提示；保存成功后重新采基线并对齐版本号。页面隐藏时不发请求。
+- 置灰用 `System.Drawing` 的 `ColorMatrix` + `Icon::FromHandle($bmp.GetHicon())`（PS2 可用）。**不要**用 `DateTimeOffset::ToUnixTimeMilliseconds` 这类 .NET 4 API，暂停判定由服务端算好下发。
 - 测试隔离：`REMINDER_TRAY_DISABLE=1` 时 `startTray` 直接返回 skipped；`test-config.js` 默认给所有临时实例加这个变量，只有托盘用例显式传 `0`。
 
 ### 9. 日志规范（`logger.js`）
@@ -153,16 +164,31 @@ node-cron 使用 6 段：`秒 分 时 日 月 周`（周：0 或 7 = 周日，1=
 - **失败不影响通知**：文件缺失在决策阶段回退系统通知音（`fallbackReason=file-missing`）；播放失败只留 `[server:sound]` warn，气泡照常、历史口径不变。
 - **测试隔离**：`REMINDER_SOUND_DISABLE=1` 时播放器直接返回 `unsupported`；`test-config.js` 默认给所有临时实例加这个变量。
 
+### 12. 数据保护（`storage.js`）
+
+- `data/` 下 JSON 的读写**只能**走 `storage.js`（`readJsonFile` / `writeJsonFileAtomic`），不要再直接 `fs.readFileSync` + `JSON.parse`。
+- 写入：先写 `<file>.tmp` 再 `rename`，成功后同步一份 `<file>.bak`；备份失败只 warn，不影响主写入。JSON 以 2 空格缩进落盘。
+- 读取：文件不存在（ENOENT）静默返回 fallback；解析失败或结构不符时，把原文件改名为 `<file>.corrupt-YYYYMMDD-HHmmss`（同秒重复加 `-2`…`-99`）保留现场，再试 `<file>.bak`，成功则标记 `restoredFrom='backup'`；两者都不可用才回退 fallback。非语法类 IO 错误（`EISDIR` / `EACCES`）只标记 `reason='read-error'`，不改名。
+- 从 `.bak` 恢复后**必须立刻写回主文件**，否则下次启动又找不到主文件；写回失败只 warn。配置回退默认值时不立即落盘（下次启动由 `initDataStore` 重建）。
+- 损坏统一经 `recordDataIssue()` 汇入 `dataIssues`（上限 5 条、按「文件 + 原因」去重），由 `GET /api/config` 的 `runtime.dataRecovery` 交给设置页提示；同一次启动内不要重复刷日志。
+- `data/tray-state.json` 是托盘的推送通道（同样原子写 + `.bak`），只由 `publishTrayState()` 写；`v` 必须单调递增，状态没变不要写盘。
+- 设置页**保持「保存才生效」**：静音、暂停、气泡时长等都不要改成即时生效；改了但没保存，只做提示（顶部计数条 + 静音/气泡时长/提示音三项字段徽标），判定一律是「当前表单值 vs 最近一次保存值」，改回原值自动消失。基线只在 `loadConfig()` 与保存成功后 `captureBaseline(cfg)` 处更新，别在别处改 `savedBaseline`。
+- 兼容 Node 12：只用 `fs` 同步 API 与 `path`，不要用 `fs.rm` / `fs/promises` 等新接口。
+
 ## 当前实现状态（对照路线图，版本命名与 `产品设计原型文档.md` 第八节一致）
 - ✅ v1.0 核心版：服务常驻、秒级调度、原生通知、JSON 原子化持久化、增删改查、通知点击跳转、pkg 打包（`node12-win-x64`）。
 - ✅ v1.5 增强版：系统托盘驻留 + 开机自启；并额外交付全局设置页（静音、气泡时长、补提醒开关与回溯时长、端口热切换、启动最小化托盘）。
 - ✅ v2.0 图形化版（部分）：6 维度标签页编辑器（`*` / 区间 / 步长 / 多选），并实时显示「接下来 5 次触发时间」（37 项断言，`npm run test:preview`）。
-- ✅ v2.5 补提醒（部分）：关机补提醒机制（`enableCatchupCheck` 开关 + `maxCatchupHours` 回溯窗口，启动时单条补发错过的点）。托盘与全局配置在源码/exe 各覆盖 98 项断言（`npm run test:config` / `npm run test:config:exe`）。
+- ✅ v2.5 补提醒（部分）：关机补提醒机制（`enableCatchupCheck` 开关 + `maxCatchupHours` 回溯窗口，启动时单条补发错过的点）。托盘与全局配置在源码/exe 各覆盖 141 项断言（`npm run test:config` / `npm run test:config:exe`）。
 - ✅ v2.5 历史记录（P0+P1）：`history.js` 触发快照存储 + 容量淘汰，独立 `/history` 页（筛选/统计/按天时间线/详情/分页/清空），主页面全局入口 + 每条提醒「历史」按钮，`historyLimit` 全局配置；`npm run test:history` 38 项断言。P2（导出 CSV、点击率趋势、稍后提醒联动）未做。
 - ✅ 日志体系：统一 `logger.js`（分级 / 按天与按大小滚动 / 保留期清理 / 字段脱敏 / 请求 ID / 进程级兜底），全量替换 `console.*`。
-- ✅ 提示音（P1-11）：`sound.js` + `assets/play-sound.ps1`，默认跟随系统通知音，可选 Windows 自带音效并在设置页试听，支持单条提醒单独静音；`npm run test:sound` 66 项断言，`test:config` 增至 98 项。
+- ✅ 提示音（P1-11）：`sound.js` + `assets/play-sound.ps1`，默认跟随系统通知音，可选 Windows 自带音效并在设置页试听，支持单条提醒单独静音；`npm run test:sound` 66 项断言，`test:config` 增至 119 项。
+- ✅ 数据保护（P0-1 补齐）：新增 `storage.js`，原子写入 + `.bak` 备份，损坏文件改名保留现场并优先从备份恢复（恢复后立刻写回主文件），配置不再因一次读取失败被默认值静默覆盖；`runtime.dataRecovery` + 设置页提示；`npm run test:guard` 34 项断言。
+- ✅ 托盘静音 / 暂停（P2-11）：托盘右键新增「暂停 1 小时 / 恢复提醒」与「静音」勾选项，`pausedUntil` 到点自动失效；静音或暂停时图标置灰、tooltip 与勾选态同步；设置页显示当前状态并支持「立即恢复」。
+- ✅ 托盘状态改为服务端推送：主程序状态变更即原子写 `data/tray-state.json`（版本号 `v` + 变更原因），托盘每秒只 stat 文件比对，彻底去掉 5 秒 HTTP 轮询（每天上万条访问日志）；暂停到期由服务端定时补发；文件不可读时降级为 60 秒 HTTP 兜底。
 - ✅ 自启状态异步化：`reg query` 改异步 `execFile` + 5 分钟缓存 + single-flight，独立接口 `GET /api/runtime/autostart`，设置页先渲染「检测中…」再回填（失败可重试）；启动校正移到 `listen()` 之后。保存开关的写路径仍同步（需立即回读校验）。
-- ⏳ 待办（详见 `产品设计原型文档.md` 第八节与第十节）：「稍后提醒」、历史记录 P2（导出 CSV / 点击率趋势）、托盘图标随静音变灰、周/月日历视图配置等。
+- ✅ 设置页「待保存」提示（精简 A）：顶部计数条「有 N 项修改还没生效，点下方『保存配置』后才会生效」+ 静音/气泡时长/提示音三个字段「待保存」徽标 + 各字段说明统一为蓝色「保存后生效」标记（清掉了原来的绿色「即时/立即生效」）+ 保存按钮变色 + 离开页面拦截 + 保存失败保留提示；冲突小字、`aria-live` 播报、动效、撤销按裁剪未做。
+- ⏳ 待办（详见 `产品设计原型文档.md` 第八节与第十节）：「稍后提醒」、历史记录 P2（导出 CSV / 点击率趋势）、周/月日历视图配置等。
 
 ## 已知性能问题与既有取舍
 - `reg query`（读注册表自启状态）在本机实测 0.4–4 秒（首次 4.3 秒）。**展示路径已异步化 + 缓存**（见「核心约定 10」），`GET /api/config` 与设置页首屏不再受影响；**写路径仍是同步调用**，保存自启开关时会有同等延迟（用户主动操作、需要立即回读校验，暂可接受）。

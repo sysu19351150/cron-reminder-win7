@@ -680,6 +680,161 @@ async function main() {
     check(hHigh.json.data.historyLimit === 10000, 'historyLimit 高于上限夹到 10000', String(hHigh.json.data.historyLimit));
     check(readConfigFile(dirI).historyLimit === 10000, 'historyLimit 已写入 config.json');
     await sI.stop();
+
+    /* ============ 9. 数据损坏恢复 + 托盘静音/暂停 ============ */
+    console.log('\n[9] 校验数据损坏恢复与托盘命令');
+    const dirJ = makeDir('j');
+    const portJ = await freePort();
+    const nowJ = Date.now();
+    fs.mkdirSync(dirJ, { recursive: true });
+    // 模拟用户机器上断电写坏的现场：config 与 reminders 都只剩半截内容，
+    // 但 reminders 还留着一份上次写入成功的 .bak
+    fs.writeFileSync(path.join(dirJ, 'config.json'), '{"muted":true,"webPort":' + portJ + ',"soundMode":"system",');
+    fs.writeFileSync(path.join(dirJ, 'reminders.json'), '[{"id":"rem_broken",');
+    fs.writeFileSync(path.join(dirJ, 'reminders.json.bak'), JSON.stringify([{
+      id: 'rem_bak', name: '备份里的提醒', cronExpr: '0 0 0 1 1 *', content: '从备份恢复',
+      enabled: true, lastFiredTimestamp: nowJ, lastCatchupTimestamp: nowJ, jumpUrl: ''
+    }], null, 2));
+    const sJ = new Server(dirJ, portJ);
+    servers.push(sJ);
+    const bootJ = await waitForApi(portJ);
+
+    check(bootJ.code === 0, '坏数据文件不影响服务启动');
+    check(bootJ.data.muted === false, '损坏的 config.json 不会被当成用户配置静默生效', String(bootJ.data.muted));
+    const recJ = (bootJ.runtime && bootJ.runtime.dataRecovery) || [];
+    check(recJ.length >= 2, 'runtime.dataRecovery 记录了损坏文件', JSON.stringify(recJ));
+    check(recJ.some(i => i.file === 'config.json' && i.reason === 'corrupt' && i.corruptPath),
+      'config.json 的损坏现场已保留', JSON.stringify(recJ));
+    check(recJ.some(i => i.file === 'reminders.json' && i.restoredFrom === 'backup'),
+      'reminders.json 标记为已从备份恢复', JSON.stringify(recJ));
+
+    const filesJ = fs.readdirSync(dirJ);
+    check(filesJ.some(n => n.indexOf('config.json.corrupt-') === 0), '目录里能找到 config 的 corrupt 现场', filesJ.join(','));
+    check(filesJ.some(n => n.indexOf('reminders.json.corrupt-') === 0), '目录里能找到 reminders 的 corrupt 现场', filesJ.join(','));
+
+    const listJ = await request(portJ, 'GET', '/api/reminders');
+    check(Array.isArray(listJ.json) && listJ.json.length === 1 && listJ.json[0].id === 'rem_bak',
+      '提醒列表已从 .bak 恢复', JSON.stringify(listJ.json));
+
+    const addJ = await request(portJ, 'POST', '/api/reminders', {
+      name: '恢复后新增', content: '写盘后应生成备份', cronExpr: '0 0 0 1 1 *', enabled: true
+    });
+    check(addJ.json && addJ.json.code === 0, '损坏恢复后仍可正常新增提醒', JSON.stringify(addJ.json));
+    const bakJ = path.join(dirJ, 'reminders.json.bak');
+    check(fs.existsSync(bakJ), '写盘后自动生成 reminders.json.bak');
+    check(JSON.parse(fs.readFileSync(bakJ, 'utf-8')).length === 2, '.bak 与主文件同步（2 条）');
+
+    const stJ = await request(portJ, 'GET', '/api/tray/state');
+    check(stJ.json && stJ.json.code === 0 && stJ.json.data.muted === false && stJ.json.data.paused === false,
+      '托盘状态接口返回默认状态', JSON.stringify(stJ.json));
+    check(stJ.json.data.port === portJ, '托盘状态里的端口与实际监听一致', String(stJ.json.data.port));
+
+    const muteJ = await request(portJ, 'POST', '/api/tray/command', { action: 'toggle-mute' });
+    check(muteJ.json.code === 0 && muteJ.json.data.muted === true, '托盘切换静音生效', JSON.stringify(muteJ.json));
+    check(readConfigFile(dirJ).muted === true, '托盘静音已落盘 config.json');
+    const muteBack = await request(portJ, 'POST', '/api/tray/command', { action: 'toggle-mute' });
+    check(muteBack.json.data.muted === false, '再切一次恢复为不静音');
+
+    const pauseJ = await request(portJ, 'POST', '/api/tray/command', { action: 'pause', minutes: 30 });
+    check(pauseJ.json.data.paused === true && pauseJ.json.data.pausedUntil > Date.now(),
+      '托盘「暂停 30 分钟」生效', JSON.stringify(pauseJ.json.data));
+    check(readConfigFile(dirJ).pausedUntil > Date.now(), '暂停截止时间已落盘（重启后仍有效）');
+    const resumeJ = await request(portJ, 'POST', '/api/tray/command', { action: 'resume' });
+    check(resumeJ.json.data.paused === false && readConfigFile(dirJ).pausedUntil === 0, '托盘「恢复」清空暂停');
+
+    const badCmd = await request(portJ, 'POST', '/api/tray/command', { action: 'explode' });
+    check(badCmd.status === 400, '未知托盘命令返回 400', String(badCmd.status));
+
+    /* ---- 托盘状态文件推送（替代 5 秒 HTTP 轮询）---- */
+    const statePath = path.join(dirJ, 'tray-state.json');
+    check(fs.existsSync(statePath), '启动后写出 tray-state.json');
+    const stateFile0 = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
+    check(typeof stateFile0.v === 'number' && stateFile0.v >= 1, '状态文件带单调版本号 v', JSON.stringify(stateFile0));
+    check(stateFile0.port === portJ && stateFile0.muted === false, '状态文件内容与运行状态一致', JSON.stringify(stateFile0));
+    check(fs.existsSync(statePath + '.bak'), '状态文件同样留 .bak 备份');
+
+    await request(portJ, 'POST', '/api/tray/command', { action: 'mute' });
+    const stateFile1 = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
+    check(stateFile1.v === stateFile0.v + 1, '状态变化时版本号 +1', stateFile0.v + ' -> ' + stateFile1.v);
+    check(stateFile1.muted === true && /tray-command:mute/.test(stateFile1.reason),
+      '状态文件记录变更来源', String(stateFile1.reason));
+
+    await request(portJ, 'POST', '/api/tray/command', { action: 'mute' });
+    const stateFile2 = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
+    check(stateFile2.v === stateFile1.v, '状态未变化时不重复写盘（版本号不变）', String(stateFile2.v));
+
+    const sameV = await request(portJ, 'GET', '/api/tray/state?v=' + stateFile2.v);
+    check(sameV.json.data.changed === false && sameV.json.data.muted === undefined &&
+      typeof sameV.json.data.v === 'number',
+      '带相同版本号查询只回轻量结果（不读配置）', JSON.stringify(sameV.json.data));
+    const oldV = await request(portJ, 'GET', '/api/tray/state?v=1');
+    check(oldV.json.data.changed === true && oldV.json.data.muted === true,
+      '版本号不一致时返回完整状态', JSON.stringify(oldV.json.data));
+
+
+    // 设置页保存静音也要走同一次发布
+    const beforeCfgSave = JSON.parse(fs.readFileSync(statePath, 'utf-8')).v;
+    await request(portJ, 'POST', '/api/config', { webPort: portJ, muted: false });
+    const afterCfgSave = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
+    check(afterCfgSave.muted === false && afterCfgSave.v === beforeCfgSave + 1,
+      '设置页保存静音后同步发布', String(afterCfgSave.v));
+
+    const quietReq = await request(portJ, 'GET', '/api/tray/state?quiet=1');
+    check(quietReq.json && quietReq.json.code === 0, 'quiet=1 的探测请求可正常返回');
+    await sleep(300);
+    const quietLog = sJ.logs.join('\n');
+    check(quietLog.indexOf('静默请求完成') === -1, '状态轮询（quiet=1）在 info 级别不写访问日志');
+    const plainPoll = await request(portJ, 'GET', '/api/tray/state?v=1');
+    check(plainPoll.json && plainPoll.json.code === 0, '不带 quiet 的状态轮询同样可正常返回');
+    await sleep(300);
+    const plainLog = sJ.logs.join('\n');
+    check(plainLog.indexOf('path="/api/tray/state"') === -1, '状态轮询不写访问日志（带不带 quiet=1 都一样）');
+    check(plainLog.indexOf('path="/api/config"') !== -1, '普通接口请求仍写访问日志');
+
+    // 暂停到期没有任何事件，必须由服务端自己补发一次，否则托盘图标会一直灰着。
+    // 用「启动时已处于暂停」的实例来验：启动发布是同步的，不受慢盘上 POST /api/config 的影响
+    const dirK = makeDir('k');
+    const portK = await freePort();
+    fs.mkdirSync(dirK, { recursive: true });
+    fs.writeFileSync(path.join(dirK, 'config.json'), JSON.stringify({
+      webPort: portK, startMinimizedToTray: false, pausedUntil: Date.now() + 9000
+    }, null, 2));
+    const sK = new Server(dirK, portK);
+    servers.push(sK);
+    await waitForApi(portK);
+    const statePathK = path.join(dirK, 'tray-state.json');
+    const readStateK = () => JSON.parse(fs.readFileSync(statePathK, 'utf-8'));
+    const pausedK = readStateK();
+    check(pausedK.paused === true && /startup/.test(pausedK.reason),
+      '启动时处于暂停则状态文件标记 paused', JSON.stringify(pausedK));
+
+    // 之后不再发任何请求，等它自己到期补发
+    let expiredK = pausedK;
+    for (let i = 0; i < 120 && expiredK.paused !== false; i += 1) {
+      await sleep(200);
+      expiredK = readStateK();
+    }
+    check(expiredK.paused === false, '暂停到期后状态文件自动转为未暂停（无需客户端再请求）', JSON.stringify(expiredK));
+    check(/pause-expired/.test(expiredK.reason), '到期补发记录 reason=pause-expired', String(expiredK.reason));
+    check(expiredK.v > pausedK.v, '到期补发同样推进版本号');
+    await sK.stop();
+
+    const cfgPageJ = await request(portJ, 'GET', '/config');
+    check(cfgPageJ.text.indexOf('id="dataRecoveryTip"') !== -1 && cfgPageJ.text.indexOf('resumeReminders') !== -1,
+      '设置页包含数据恢复提示与暂停恢复入口');
+    check(cfgPageJ.text.indexOf('pullTrayState') !== -1 && cfgPageJ.text.indexOf("'/api/tray/state'") !== -1 &&
+      cfgPageJ.text.indexOf('isFieldDirty') !== -1,
+      '设置页会跟随托盘状态（带版本号轻量比对，未保存的勾选不被覆盖）');
+    check(cfgPageJ.text.indexOf('id="dirtyBar"') !== -1 && cfgPageJ.text.indexOf('id="dirtyTagMuted"') !== -1 &&
+      cfgPageJ.text.indexOf('id="dirtyTagDuration"') !== -1 && cfgPageJ.text.indexOf('captureBaseline') !== -1 &&
+      cfgPageJ.text.indexOf('beforeunload') !== -1,
+      '设置页有未保存提示（顶部计数 + 字段徽标 + 离开拦截）');
+    check(cfgPageJ.text.indexOf('还没生效') !== -1 &&
+      cfgPageJ.text.split('待保存').length - 1 >= 3 &&
+      cfgPageJ.text.split('保存后生效').length - 1 >= 6 &&
+      cfgPageJ.text.indexOf('立即生效') === -1 && cfgPageJ.text.indexOf('scope-now') === -1,
+      '设置页文案一律「保存后生效」，不出现「立即生效/即时」');
+    await sJ.stop();
   } catch (e) {
     console.error('\n测试脚本异常:', e);
     for (const s of servers) {

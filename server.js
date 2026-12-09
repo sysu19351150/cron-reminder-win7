@@ -11,6 +11,7 @@ const { findLastMissedTriggerPoint } = require('./cron-catchup');
 const logging = require('./logger');
 const historyStore = require('./history');
 const sound = require('./sound');
+const storage = require('./storage');
 
 // 数据文件路径：打包成 exe 后 __dirname 指向只读快照，运行时数据统一放到 exe 同级目录
 // REMINDER_DATA_DIR 仅用于自动化测试时把数据隔离到临时目录
@@ -21,6 +22,7 @@ const DATA_DIR = process.env.REMINDER_DATA_DIR
 const DATA_PATH = path.join(DATA_DIR, 'reminders.json');
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 const HISTORY_PATH = path.join(DATA_DIR, 'history.json');
+const TRAY_STATE_PATH = path.join(DATA_DIR, 'tray-state.json');
 const ICON_PATH = path.join(APP_DIR, 'assets', 'icon.png');
 const DEFAULT_PORT = 28765;
 
@@ -89,7 +91,9 @@ const DEFAULT_CONFIG = {
   // 音效来源：system=跟随 Windows 声音方案（通知器自己发声）/ builtin=播放下面的系统内置音效 / off=不出声
   soundMode: 'system',
   // soundMode=builtin 时选中的音效 id（见 sound.js 的 SOUND_CATALOG）
-  soundFile: 'windows-notify'
+  soundFile: 'windows-notify',
+  // 托盘「暂停 1 小时」写入的恢复时间点（毫秒时间戳，0=未暂停）；到点自动失效，不需要定时器
+  pausedUntil: 0
 };
 
 // 数值型配置的取值范围，前端配置页与后端校验共用同一套口径
@@ -222,8 +226,14 @@ function applyNotifyWait(options) {
 // soundPreference：单条提醒自己的开关，false=本条不出声，undefined=跟随全局
 function notifyUser(options, jumpUrl, historyId, soundPreference) {
   const config = loadConfig();
-  if (config.muted) {
-    logNotify.info('全局静音，已跳过通知', { title: options.title, message: options.message });
+  // 全局静音与「暂停 1 小时」都在出口拦截：暂停到点自动失效，不需要清理定时器
+  const paused = !!(config.pausedUntil && config.pausedUntil > Date.now());
+  if (config.muted || paused) {
+    logNotify.info(paused ? '提醒已暂停，已跳过通知' : '全局静音，已跳过通知', {
+      title: options.title,
+      message: options.message,
+      pausedUntil: paused ? config.pausedUntil : 0
+    });
     if (historyId) historyStore.update(historyId, { status: 'muted' });
     return false;
   }
@@ -323,20 +333,50 @@ function initDataStore() {
   if (!fs.existsSync(HISTORY_PATH)) fs.writeFileSync(HISTORY_PATH, '[]');
 }
 
-// 原子化安全写入JSON文件
+// 原子化安全写入 JSON（写入成功后留一份 .bak，供文件损坏时恢复）
 function saveReminders(reminders) {
-  const tempPath = DATA_PATH + '.tmp';
-  fs.writeFileSync(tempPath, JSON.stringify(reminders, null, 2));
-  fs.renameSync(tempPath, DATA_PATH);
+  storage.writeJsonFileAtomic(DATA_PATH, reminders, { logger: logStore });
   logStore.debug('提醒数据已写入', { path: DATA_PATH, count: reminders.length });
 }
 
-// 原子化安全写入配置文件
+// 原子化安全写入配置（同样保留 .bak）
 function saveConfig(config) {
-  const tempPath = CONFIG_PATH + '.tmp';
-  fs.writeFileSync(tempPath, JSON.stringify(config, null, 2));
-  fs.renameSync(tempPath, CONFIG_PATH);
+  storage.writeJsonFileAtomic(CONFIG_PATH, config, { logger: logConfig });
   logConfig.debug('全局配置已写入', { path: CONFIG_PATH });
+}
+
+// 最近的数据损坏/恢复事件（进程内，最多留 5 条），设置页用来提示「数据已恢复」
+const dataIssues = [];
+const DATA_ISSUE_LIMIT = 5;
+
+function recordDataIssue(issue) {
+  if (!issue) return;
+  const key = issue.path + '|' + issue.reason + '|' + (issue.corruptPath || '');
+  if (dataIssues.some(item => item.key === key)) return;
+  dataIssues.push(Object.assign({ key: key }, issue));
+  while (dataIssues.length > DATA_ISSUE_LIMIT) dataIssues.shift();
+}
+
+// 读取提醒数据：损坏时保留现场、优先从 .bak 恢复，
+// 绝不让一份坏文件把启动流程（补提醒检查）打断
+function readRemindersFromDisk() {
+  const read = storage.readJsonFile(DATA_PATH, {
+    expected: 'array',
+    fallback: [],
+    logger: logStore
+  });
+  recordDataIssue(read.issue);
+  const list = Array.isArray(read.value) ? read.value : [];
+  const migrated = list.map(migrateReminderFields);
+  // 从备份恢复后立刻写回主文件，否则下次读取只会看到“文件不存在”
+  if (read.issue && read.issue.restoredFrom === 'backup') {
+    try {
+      saveReminders(migrated);
+    } catch (e) {
+      logStore.warn('恢复后写回提醒数据失败', { err: e });
+    }
+  }
+  return migrated;
 }
 
 // 布尔值宽松解析：字符串 "false" 不能被当成 true
@@ -358,6 +398,13 @@ function clampNumber(value, limits, defaultValue) {
   if (rounded < limits.min) return limits.min;
   if (rounded > limits.max) return limits.max;
   return rounded;
+}
+
+// 暂停恢复时间点：非数字、非正数一律当作「未暂停」，合法值存成整数毫秒
+function normalizePausedUntil(value) {
+  const n = Number(value);
+  if (!isFinite(n) || n <= 0) return 0;
+  return Math.round(n);
 }
 
 // 配置归一化：无论文件里是什么脏数据，读出/写入前都收敛成合法结构
@@ -383,18 +430,29 @@ function normalizeConfig(input, base) {
   if ('soundEnabled' in src) merged.soundEnabled = toBool(src.soundEnabled);
   if ('soundMode' in src) merged.soundMode = sound.normalizeSoundMode(src.soundMode);
   if ('soundFile' in src) merged.soundFile = sound.normalizeSoundFile(src.soundFile);
+  if ('pausedUntil' in src) merged.pausedUntil = normalizePausedUntil(src.pausedUntil);
   return merged;
 }
 
-// 读取全局配置，自动补全缺失字段
+// 读取全局配置，自动补全缺失字段。
+// 文件损坏时保留现场并优先从 .bak 恢复，绝不静默把用户设置换成默认值。
 function loadConfig() {
-  let raw;
-  try {
-    raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
-  } catch (e) {
-    raw = {};
+  const read = storage.readJsonFile(CONFIG_PATH, {
+    expected: 'object',
+    fallback: {},
+    logger: logConfig
+  });
+  recordDataIssue(read.issue);
+  const cfg = normalizeConfig(read.value, DEFAULT_CONFIG);
+  // 从备份恢复后立刻写回，避免下一次启动又找不到主文件
+  if (read.issue && read.issue.restoredFrom === 'backup') {
+    try {
+      saveConfig(cfg);
+    } catch (e) {
+      logConfig.warn('恢复后写回配置失败', { err: e });
+    }
   }
-  return normalizeConfig(raw, DEFAULT_CONFIG);
+  return cfg;
 }
 
 /* ---------------- 开机自启（写 HKCU Run 项） ---------------- */
@@ -624,6 +682,85 @@ function isTrayActive() {
   return !!(trayProcess && trayProcess.pid);
 }
 
+// 托盘助手轮询的运行状态：静音开关、暂停截止点、端口。
+// paused 由服务端算好，托盘脚本不必自己换算毫秒时间（PS 2.0 没有现成的时间戳转换）
+function buildTrayState(config) {
+  const cfg = config || loadConfig();
+  const pausedUntil = cfg.pausedUntil || 0;
+  return {
+    muted: !!cfg.muted,
+    paused: pausedUntil > Date.now(),
+    pausedUntil: pausedUntil,
+    port: activePort || trayPort || 0
+  };
+}
+
+// 托盘状态推送：状态一变就写一份 tray-state.json，托盘助手只比对文件时间戳。
+// 以前托盘每 5 秒发一次 HTTP，一天上万条访问日志会把排障信息挤掉，延迟还慢半拍。
+let traySeq = 0;
+let lastTraySignature = '';
+let trayExpireTimer = null;
+
+// 暂停到期本身没有事件，不补一次状态托盘图标会一直灰着
+function scheduleTrayExpiry(state) {
+  if (trayExpireTimer) {
+    clearTimeout(trayExpireTimer);
+    trayExpireTimer = null;
+  }
+  if (!state || !state.paused || !state.pausedUntil) return;
+  const delay = Math.min(Math.max(state.pausedUntil - Date.now(), 0), 2147483000) + 50;
+  trayExpireTimer = setTimeout(() => {
+    trayExpireTimer = null;
+    publishTrayState('pause-expired');
+  }, delay);
+  if (trayExpireTimer.unref) trayExpireTimer.unref();
+}
+
+// 返回 {changed, v, state}；changed=false 时不写盘，避免同一状态反复落盘
+function publishTrayState(reason, config) {
+  const state = buildTrayState(config);
+  const signature = JSON.stringify(state);
+  if (signature === lastTraySignature) {
+    scheduleTrayExpiry(state);
+    return { changed: false, v: traySeq, state: state };
+  }
+  lastTraySignature = signature;
+  traySeq += 1;
+  const payload = Object.assign({ v: traySeq, at: Date.now(), reason: reason || '' }, state);
+  try {
+    storage.writeJsonFileAtomic(TRAY_STATE_PATH, payload, { logger: logTray });
+    logTray.debug('托盘状态已发布', { v: traySeq, reason: payload.reason, paused: payload.paused });
+  } catch (e) {
+    logTray.warn('托盘状态文件写入失败', { err: e, path: TRAY_STATE_PATH });
+  }
+  scheduleTrayExpiry(state);
+  return { changed: true, v: traySeq, state: payload };
+}
+
+// 托盘菜单命令：toggle-mute / mute / unmute / pause(minutes) / resume。
+// 与设置页共用同一份配置，谁后改谁生效，不需要额外的同步机制。
+function applyTrayCommand(action, body) {
+  const cfg = loadConfig();
+  if (action === 'toggle-mute' || action === 'mute' || action === 'unmute') {
+    cfg.muted = action === 'toggle-mute' ? !cfg.muted : action === 'mute';
+  } else if (action === 'pause') {
+    const minutes = clampNumber(body && body.minutes, { min: 1, max: 1440 }, 60);
+    cfg.pausedUntil = Date.now() + minutes * 60000;
+  } else if (action === 'resume') {
+    cfg.pausedUntil = 0;
+  } else {
+    return { ok: false, reason: 'unknown-action' };
+  }
+  saveConfig(cfg);
+  logConfig.info('托盘命令已执行', {
+    action: action,
+    muted: cfg.muted,
+    pausedUntil: cfg.pausedUntil
+  });
+  publishTrayState('tray-command:' + action, cfg);
+  return { ok: true };
+}
+
 // 释放托盘脚本到临时目录；内容没变就复用，避免每次启动都写盘
 function prepareTrayScript() {
   return prepareScript(TRAY_SCRIPT_SRC, TRAY_TEMP_DIR, 'tray.ps1');
@@ -663,6 +800,7 @@ function startTray(port) {
       '-Port', String(port),
       '-ExePath', process.execPath,
       '-StopFile', stopFile,
+      '-StateFile', TRAY_STATE_PATH,
       '-HideConsole', String(hideConsole)
     ];
     const child = spawn('powershell.exe', args, {
@@ -802,10 +940,10 @@ function runCatchupCheck() {
   // 如果补提醒开关关闭，直接跳过整个回溯流程
   if (!config.enableCatchupCheck) {
     logCatchup.info('补提醒功能已关闭，跳过回溯检查');
-    return JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8')).map(migrateReminderFields);
+    return readRemindersFromDisk();
   }
   
-  const reminders = JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8')).map(migrateReminderFields);
+  const reminders = readRemindersFromDisk();
   const now = Date.now();
   const maxCatchupWindow = config.maxCatchupHours * 3600 * 1000;
   // 当前这一秒留给 cron 自己触发，补提醒只处理更早的时间点
@@ -894,7 +1032,7 @@ function startTask(reminder) {
       ...getIconOption()
     }, reminder.jumpUrl, historyRecord && historyRecord.id, reminder.soundEnabled);
     // 更新最后触发时间戳并持久化
-    const list = JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8')).map(migrateReminderFields);
+    const list = readRemindersFromDisk();
     const idx = _.findIndex(list, { id: reminder.id });
     if (idx !== -1) {
       list[idx].lastFiredTimestamp = now;
@@ -957,8 +1095,11 @@ function handleRequest(req, res) {
       status: res.statusCode,
       durationMs: Date.now() - startedAt
     };
-    // 接口记 info，静态资源记 debug，避免页面资源刷屏
-    if (urlPath.indexOf('/api/') === 0) logHttp.info('接口请求完成', meta);
+    // 接口记 info，静态资源记 debug，避免页面资源刷屏；
+    // 状态探测是高频轮询（设置页每 2 秒一次），不管调用方带不带 quiet=1，一律降到 debug
+    const quiet = /[?&]quiet=1(&|$)/.test(String(req.url || '')) || urlPath === '/api/tray/state';
+    if (quiet) logHttp.debug('静默请求完成', meta);
+    else if (urlPath.indexOf('/api/') === 0) logHttp.info('接口请求完成', meta);
     else logHttp.debug('静态资源请求完成', meta);
   });
 
@@ -1026,6 +1167,14 @@ function handleRequest(req, res) {
         trayActive: isTrayActive(),
         trayPid: trayProcess ? trayProcess.pid : 0,
         trayError: lastTrayError,
+        // 本次启动以来的数据损坏/恢复记录（保留现场、从 .bak 恢复时非空，设置页据此提示）
+        dataRecovery: dataIssues.map(item => ({
+          file: item.file,
+          reason: item.reason,
+          corruptPath: item.corruptPath,
+          restoredFrom: item.restoredFrom,
+          at: item.at
+        })),
         dataDir: DATA_DIR,
         configPath: CONFIG_PATH,
         logDir: LOG_DIR,
@@ -1045,6 +1194,39 @@ function handleRequest(req, res) {
       logConfig.warn('读取开机自启状态失败', { err: e });
       if (res.finished) return;
       sendJson(res, { code: 0, data: { state: 'error', value: '', checkedAt: Date.now(), reason: e.message } });
+    });
+    return;
+  }
+
+  // API接口：托盘状态（主路径是状态文件推送，这里只作兜底与人工排查入口）
+  // 带 v=<版本号> 且未变化时只回几十字节，便于将来做长轮询或轻量探测
+  if (pathname === '/api/tray/state' && req.method === 'GET') {
+    const qs = querystring.parse(req.url.split('?')[1] || '');
+    // 版本号没变就先返回，不读配置、不碰磁盘：设置页每 2 秒比对一次，成本只有几十字节
+    if (qs.v !== undefined && String(qs.v) === String(traySeq)) {
+      return sendJson(res, { code: 0, data: { v: traySeq, changed: false } });
+    }
+    const state = buildTrayState();
+    return sendJson(res, { code: 0, data: Object.assign({ v: traySeq, changed: true }, state) });
+  }
+
+  // API接口：托盘命令（静音开关 / 暂停 / 恢复）
+  if (pathname === '/api/tray/command' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => {
+      body += chunk;
+      if (body.length > 1024 * 10) req.destroy();
+    });
+    req.on('end', () => {
+      let payload = {};
+      try {
+        payload = JSON.parse(body || '{}');
+      } catch (e) {
+        return sendJson(res, { code: -1, msg: '命令格式不正确' }, 400);
+      }
+      const result = applyTrayCommand(payload && payload.action, payload);
+      if (!result.ok) return sendJson(res, { code: -1, msg: '未知的托盘命令' }, 400);
+      return sendJson(res, { code: 0, data: Object.assign({ v: traySeq }, buildTrayState()) });
     });
     return;
   }
@@ -1105,6 +1287,9 @@ function handleRequest(req, res) {
           stopTray();
           trayApplied = Object.assign({ changed: false, restarted: true }, startTray(activePort));
         }
+
+        // 静音/暂停/端口可能在设置页里被改，统一在这里发布一次（没变化不写盘）
+        publishTrayState('config-save', finalConfig);
 
         sendJson(res, {
           code: 0,
@@ -1190,9 +1375,7 @@ function handleRequest(req, res) {
 
   // API接口：获取所有提醒
   if (req.url === '/api/reminders' && req.method === 'GET') {
-    const list = JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8'))
-      .map(migrateReminderFields)
-      .filter(item => !item.deleted);
+    const list = readRemindersFromDisk().filter(item => !item.deleted);
     return sendJson(res, list);
   }
 
@@ -1208,7 +1391,7 @@ function handleRequest(req, res) {
     req.on('end', () => {
       try {
         const newReminder = migrateReminderFields(JSON.parse(body));
-        const list = JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8')).map(migrateReminderFields);
+        const list = readRemindersFromDisk();
         const isEdit = !!newReminder.id;
         
         if (newReminder.id) {
@@ -1250,7 +1433,7 @@ function handleRequest(req, res) {
   // API接口：逻辑删除（标记 deleted=true 并停用，不物理移除，保留历史数据）
   if (req.url.startsWith('/api/reminders/') && req.method === 'DELETE') {
     const id = req.url.split('/').pop();
-    let list = JSON.parse(fs.readFileSync(DATA_PATH, 'utf-8')).map(migrateReminderFields);
+    let list = readRemindersFromDisk();
     const index = _.findIndex(list, item => item.id === id && !item.deleted);
     if (index === -1) {
       logStore.warn('删除提醒失败：未找到可删除的提醒', { reminderId: id });
@@ -1388,6 +1571,9 @@ async function main() {
   setImmediate(() => {
     reconcileAutoStart(config.autoStart);
   });
+
+  // 先把状态文件写出来，托盘助手启动时直接读，不依赖 HTTP 是否已经就绪
+  publishTrayState('startup', config);
 
   // 按配置驻留托盘：打包 exe 时助手会隐藏控制台窗口，双击图标可回到配置页
   if (config.startMinimizedToTray) {
