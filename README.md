@@ -30,7 +30,7 @@ npm start
 ## 生成测试数据（可选）
 
 ```bash
-node test-init.js
+npm run init:demo
 ```
 
 会写入 3 条测试提醒（会覆盖当前提醒数据）。

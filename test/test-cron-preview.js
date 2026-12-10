@@ -1,7 +1,7 @@
 /**
  * Cron 触发时间预览引擎测试
  *
- * 用法：node test-cron-preview.js / npm run test:preview
+ * 用法：node test/test-cron-preview.js / npm run test:preview
  *
  * 预览引擎内联在 public/index.html 的 CRON_PREVIEW_START / CRON_PREVIEW_END 之间，
  * 这里直接提取该代码块在 Node VM 中运行，验证与 node-cron 一致的触发时间计算。
@@ -11,7 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const html = fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8');
+const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
 const match = /\/\* CRON_PREVIEW_START \*\/([\s\S]*?)\/\* CRON_PREVIEW_END \*\//.exec(html);
 if (!match) {
   console.error('未在 public/index.html 中找到 CRON_PREVIEW 代码块');

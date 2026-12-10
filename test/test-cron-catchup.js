@@ -1,12 +1,12 @@
 /**
  * cron 补提醒定位函数单元测试
  *
- * 用法：node test-cron-catchup.js / npm run test:catchup
+ * 用法：node test/test-cron-catchup.js / npm run test:catchup
  *
  * 目标：验证 cron-catchup.js 的 expandField / parseCronValues / findLastMissedTriggerPoint
  *      与旧 server.js 中「逐秒遍历再取最后」的行为完全一致，且只返回最后一个命中点。
  */
-const { expandField, parseCronValues, findLastMissedTriggerPoint } = require('./cron-catchup');
+const { expandField, parseCronValues, findLastMissedTriggerPoint } = require('../cron-catchup');
 
 let pass = 0;
 let fail = 0;

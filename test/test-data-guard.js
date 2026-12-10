@@ -15,7 +15,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const storage = require('./storage');
+const storage = require('../storage');
 
 let pass = 0;
 let fail = 0;
@@ -166,7 +166,7 @@ console.log('\n[5] 历史记录模块接入');
   const dir = makeDir();
   const file = path.join(dir, 'history.json');
   fs.writeFileSync(file, '[{"id":"hist_1",');
-  const history = require('./history');
+  const history = require('../history');
   history.init({ filePath: file, logger: makeLogger() });
   check(history.count() === 0, 'history.json 损坏时返回空列表而不是抛异常');
   const corrupt = fs.readdirSync(dir).filter(n => n.indexOf('history.json.corrupt-') === 0);

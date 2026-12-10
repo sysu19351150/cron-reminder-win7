@@ -11,12 +11,14 @@
 ```bash
 npm install        # 依赖：lodash、node-cron、node-notifier（devDependencies: pkg）
 npm start          # 启动服务，配置页 http://localhost:28765（运行日志写入 data/logs/）
-node test-init.js  # 可选：生成 3 条测试提醒数据
+npm run init:demo  # 可选：生成 3 条测试提醒数据
 npm run test:config        # 源码模式跑全局配置/托盘生效性检查
 npm run test:config:exe    # 同一套检查跑打包后的 exe
 npm run test:preview       # 校验前端「接下来 5 次触发时间」计算
+npm run test:catchup       # 校验关机补提醒的定位算法
 npm run test:history       # 校验提醒历史记录（记录口径/快照/容量/筛选分页/统计/清空）
 npm run test:sound         # 校验提示音（音效归一化/发声决策/双响映射/播放器节流与超时）
+npm run test:guard         # 校验数据保护（读取分支/现场保留/备份恢复/原子写）
 npm run build      # pkg 打包为单文件 dist/reminder-server.exe（node12-win-x64）
 ```
 
@@ -36,11 +38,14 @@ npm run build      # pkg 打包为单文件 dist/reminder-server.exe（node12-wi
 | `assets/play-sound.ps1` | 提示音播放助手：PowerShell 2.0 + System.Media.SoundPlayer，播完即退出 | 必须 PS2 兼容、UTF-8 BOM；经同一个 `prepareScript()` 释放到临时目录 |
 | `产品设计原型文档.md` | 完整产品设计 + 分优先级路线图（P0~P3） | 权威规格来源 |
 | `package.json` | 依赖、scripts、pkg 打包配置（assets 含 public、assets 与 notifu.exe） | Win7 打包用 node12 目标 |
-| `test-init.js` | 一次性写入 3 条测试提醒 | 会覆盖 `data/reminders.json` |
-| `test-cron-preview.js` | 从 `index.html` 提取预览引擎并校验与 node-cron 一致 | 改预览算法/标记块时同步维护 |
-| `test-history.js` | 历史记录 38 项断言（记录口径/快照/容量/筛选分页/统计/清空） | 改 history.js / 历史 API 时同步维护 |
-| `test-sound.js` | 提示音 66 项断言（归一化/决策/双响映射/播放器节流与超时） | 改 sound.js / `/api/sounds` 时同步维护；不得真的出声 |
-| `test-data-guard.js` | 数据保护 34 项断言（读取分支/现场保留/备份恢复/原子写/历史降级） | 改 `storage.js` 的读写语义或文件名规则时同步维护 |
+| `test/` | **全部可执行测试脚本放这里**（零依赖自研断言脚本，不是 jest）；根目录不再新增 `test-*.js` | 脚本内引用模块用 `../`，源码根用 `path.join(__dirname, '..')`；新增脚本同时补 `package.json` 的 `test:*` |
+| `test/test-init.js` | 一次性写入 3 条测试提醒（`npm run init:demo`） | 会覆盖 `data/reminders.json` |
+| `test/test-config.js` | 全局配置/托盘/端口热切换等生效性检查（源码或 `--exe` 打包产物） | 新增配置字段必须补断言，见「核心约定」 |
+| `test/test-cron-preview.js` | 从 `index.html` 提取预览引擎并校验与 node-cron 一致 | 改预览算法/标记块时同步维护 |
+| `test/test-cron-catchup.js` | 补提醒定位算法 40 项断言（字段展开/范围解析/与旧实现等价） | 改 `cron-catchup.js` 时同步维护 |
+| `test/test-history.js` | 历史记录 38 项断言（记录口径/快照/容量/筛选分页/统计/清空） | 改 history.js / 历史 API 时同步维护 |
+| `test/test-sound.js` | 提示音 66 项断言（归一化/决策/双响映射/播放器节流与超时） | 改 sound.js / `/api/sounds` 时同步维护；不得真的出声 |
+| `test/test-data-guard.js` | 数据保护 34 项断言（读取分支/现场保留/备份恢复/原子写/历史降级） | 改 `storage.js` 的读写语义或文件名规则时同步维护 |
 | `data/*.json` | 运行时数据，已被 `.gitignore` 忽略 | 首次运行自动生成 |
 
 ## 核心约定（改动前必读）
@@ -74,7 +79,7 @@ node-cron 使用 6 段：`秒 分 时 日 月 周`（周：0 或 7 = 周日，1=
 `muted`、`notificationDuration`（1-60 秒）、`maxCatchupHours`（1-168）、`webPort`（1024-65535）、`autoStart`、`enableCatchupCheck`、`startMinimizedToTray`（默认 `true`）、`historyLimit`（100-10000，默认 1000）。
 提示音三项：`soundEnabled`（默认 `true`）、`soundMode`（`system` / `builtin` / `off`，默认 `system`）、`soundFile`（`builtin` 时选中 `sound.js` 目录里的音效 id，默认 `windows-notify`）。
 托盘暂停：`pausedUntil`（毫秒时间戳，默认 `0`）。大于当前时间即视为「已暂停」，到点自动失效（不依赖定时器）；`muted` 与它任一成立都不弹气泡，但照常写历史（`status=muted`）。
-新增字段必须同步：`DEFAULT_CONFIG` → `normalizeConfig` → `config.html` 表单/`LIMITS` → `test-config.js` 断言。
+新增字段必须同步：`DEFAULT_CONFIG` → `normalizeConfig` → `config.html` 表单/`LIMITS` → `test/test-config.js` 断言。
 
 ### 3.2 历史记录（`data/history.json`，数组，追加序即时间序）
 ```json
@@ -133,11 +138,11 @@ node-cron 使用 6 段：`秒 分 时 日 月 周`（周：0 或 7 = 周日，1=
 - 托盘启动时直接读状态文件，不需要服务端口已就绪；菜单命令的响应体自带最新状态，点完立即刷新。
 - 设置页反向联动：页面可见时每 2 秒 `GET /api/tray/state?v=<上次版本>`（版本没变只回 `{v, changed:false}`，不读配置、不碰磁盘），变了才回填静音勾选与「提醒状态」；用户改了勾选但没保存时（`isFieldDirty('muted')` 为真）不覆盖输入，徽标与顶部条继续提示；保存成功后重新采基线并对齐版本号。页面隐藏时不发请求。
 - 置灰用 `System.Drawing` 的 `ColorMatrix` + `Icon::FromHandle($bmp.GetHicon())`（PS2 可用）。**不要**用 `DateTimeOffset::ToUnixTimeMilliseconds` 这类 .NET 4 API，暂停判定由服务端算好下发。
-- 测试隔离：`REMINDER_TRAY_DISABLE=1` 时 `startTray` 直接返回 skipped；`test-config.js` 默认给所有临时实例加这个变量，只有托盘用例显式传 `0`。
+- 测试隔离：`REMINDER_TRAY_DISABLE=1` 时 `startTray` 直接返回 skipped；`test/test-config.js` 默认给所有临时实例加这个变量，只有托盘用例显式传 `0`。
 
 ### 9. 日志规范（`logger.js`）
 
-- 服务端所有输出统一走 `logger.js`，**禁止**再出现 `console.log/warn/error`；`test-config.js` 的部分断言依赖日志文案，改文案要同步维护断言。
+- 服务端所有输出统一走 `logger.js`，**禁止**再出现 `console.log/warn/error`；`test/test-config.js` 的部分断言依赖日志文案，改文案要同步维护断言。
 - 位置：`data/logs/app-YYYY-MM-DD.log`（打包后为 exe 同级 `data/logs`），可用 `REMINDER_LOG_DIR` 覆盖。
 - 格式：`2026-12-09 10:03:47.191 INFO  [server:http] 接口请求完成 reqId="…" method="GET" path="/api/reminders" status=200 durationMs=13`。字符串值统一加引号，异常展开为 `err.message` / `err.stack`。
 - 级别：`error > warn > info > debug`，默认 `info`（接口访问记 info，静态资源记 debug），用 `REMINDER_LOG_LEVEL` 调整。
@@ -162,7 +167,7 @@ node-cron 使用 6 段：`秒 分 时 日 月 周`（周：0 或 7 = 周日，1=
 - **播放器**：`assets/play-sound.ps1` + `System.Media.SoundPlayer.PlaySync()`（.NET 2.0/3.5 自带，PS2 可跑）。脚本经 `prepareScript()` 补 BOM 后释放到 `%TEMP%\win7-tiny-reminder-sound`，延迟到首次发声才释放。
 - **节流**：同一时刻只允许一个播放进程（`busy`），同一音效 800ms 内只播一次（`duplicate`），播放超过 15 秒强制结束（`timeoutMs`），避免多条提醒同一秒触发叠成噪音。
 - **失败不影响通知**：文件缺失在决策阶段回退系统通知音（`fallbackReason=file-missing`）；播放失败只留 `[server:sound]` warn，气泡照常、历史口径不变。
-- **测试隔离**：`REMINDER_SOUND_DISABLE=1` 时播放器直接返回 `unsupported`；`test-config.js` 默认给所有临时实例加这个变量。
+- **测试隔离**：`REMINDER_SOUND_DISABLE=1` 时播放器直接返回 `unsupported`；`test/test-config.js` 默认给所有临时实例加这个变量。
 
 ### 12. 数据保护（`storage.js`）
 

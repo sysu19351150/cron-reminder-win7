@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const DATA_PATH = path.join(__dirname, 'data', 'reminders.json');
+const DATA_PATH = path.join(__dirname, '..', 'data', 'reminders.json');
 
 // 预设测试案例
 const testReminders = [

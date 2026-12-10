@@ -2,8 +2,8 @@
  * 提醒历史记录检查脚本（可重复运行，不污染真实数据）
  *
  * 用法：
- *   node test-history.js                    # 用源码起服务（npm run test:history）
- *   node test-history.js --exe dist/reminder-server.exe
+ *   node test/test-history.js                    # 用源码起服务（npm run test:history）
+ *   node test/test-history.js --exe dist/reminder-server.exe
  *
  * 覆盖：
  *  - 触发即记录（正常触发 / 静音跳过 / 补提醒），名称与内容为触发时快照；
@@ -19,7 +19,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const ROOT = __dirname;
+const ROOT = path.join(__dirname, '..');
 const argv = process.argv.slice(2);
 const exeIndex = argv.indexOf('--exe');
 const EXE_PATH = exeIndex !== -1 && argv[exeIndex + 1] ? path.resolve(argv[exeIndex + 1]) : '';

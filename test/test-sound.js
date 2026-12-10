@@ -1,7 +1,7 @@
 /**
  * 提示音模块单元测试
  *
- * 用法：node test-sound.js / npm run test:sound
+ * 用法：node test/test-sound.js / npm run test:sound
  *
  * 目标：
  *   1) 配置归一化：soundMode / soundFile 的白名单收敛（防脏值、防路径注入）
@@ -16,7 +16,7 @@ const os = require('os');
 const path = require('path');
 const EventEmitter = require('events');
 const notifierUtils = require('node-notifier/lib/utils');
-const sound = require('./sound');
+const sound = require('../sound');
 
 let pass = 0;
 let fail = 0;

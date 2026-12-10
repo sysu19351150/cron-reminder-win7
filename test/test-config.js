@@ -2,8 +2,8 @@
  * 全局配置生效性检查脚本（可重复运行，不污染真实数据）
  *
  * 用法：
- *   node test-config.js                      # 用源码起服务（npm run test:config）
- *   node test-config.js --exe dist/reminder-server.exe   # 直接验证打包后的 exe
+ *   node test/test-config.js                      # 用源码起服务（npm run test:config）
+ *   node test/test-config.js --exe dist/reminder-server.exe   # 直接验证打包后的 exe
  *
  * 做法：
  *  - 用 REMINDER_DATA_DIR 把数据隔离到临时目录、用随机空闲端口启动独立实例；
@@ -19,7 +19,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const ROOT = __dirname;
+const ROOT = path.join(__dirname, '..');
 
 // --exe <path> 时直接测打包产物，避免源码在慢速网络盘上加载依赖过慢
 const argv = process.argv.slice(2);

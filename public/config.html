@@ -9,7 +9,7 @@
 
     body {
       margin: 0;
-      padding: 28px 16px 56px;
+      padding: 28px 16px 0;
       font-family: "微软雅黑", "Microsoft YaHei", "Segoe UI", Arial, sans-serif;
       font-size: 14px;
       line-height: 1.5;
@@ -68,6 +68,9 @@
       border-radius: 6px;
       box-shadow: 0 1px 3px rgba(0, 0, 0, .06);
     }
+
+    /* 末张卡片（服务配置）贴住页面底部：吸底保存条才能与窗口下沿齐平，不留灰边 */
+    .wrap > .card:last-child { margin-bottom: 0; }
 
     .card-title {
       margin: 0 0 6px;
@@ -261,17 +264,25 @@
     .btn-default { color: #48576a; background: #fff; border-color: #d6dce4; }
     .btn-default:hover { color: #2d8cf0; border-color: #2d8cf0; }
 
+    /* 保存按钮行吸底：页面再长也不用滚到底才能保存，负边距让吸底条贴满卡片宽度 */
     .form-actions {
-      margin-top: 18px;
-      padding-top: 16px;
-      border-top: 1px dashed #e3e8ee;
+      position: sticky;
+      bottom: 0;
+      z-index: 20;
+      margin: 18px -24px -20px;
+      padding: 14px 24px 16px;
+      background: #fff;
+      border-top: 1px solid #e3e8ee;
+      border-radius: 0 0 6px 6px;
+      box-shadow: 0 -6px 12px -6px rgba(0, 0, 0, .12);
     }
     .form-actions .btn { margin-right: 10px; }
+    .form-actions .btn:last-child { margin-right: 0; }
 
     /* ---------- 保存结果提示 ---------- */
     .result {
       display: none;
-      margin-top: 14px;
+      margin: 0 0 12px;
       padding: 10px 14px;
       font-size: 13px;
       line-height: 1.5;
@@ -288,8 +299,10 @@
     .notice .mono { word-break: break-all; }
 
     @media (max-width: 640px) {
-      body { padding: 18px 12px 40px; }
+      body { padding: 18px 12px 0; }
       .card { padding: 16px; }
+      .form-actions { margin: 16px -16px -16px; padding: 12px 16px 14px; }
+      .form-actions .btn { margin-right: 8px; }
       .page-head { flex-direction: column; }
       .form-group { display: block; }
       .form-group > label {
@@ -459,12 +472,11 @@
         </div>
 
         <div class="form-actions">
+          <div class="result" id="result"></div>
           <button class="btn btn-primary" id="saveBtn" onclick="saveConfig()">保存配置</button>
           <button class="btn btn-default" onclick="loadConfig()">重新读取</button>
           <button class="btn btn-default" onclick="resetDefault()">恢复默认</button>
         </div>
-
-        <div class="result" id="result"></div>
       </form>
     </div>
 
